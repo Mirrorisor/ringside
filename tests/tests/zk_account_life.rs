@@ -14,7 +14,8 @@ use zk::{Status, ZkAccount, ZkError};
 async fn close_and_request_again(env: &mut Env) -> ZkAccount {
     let o = env.owner.insecure_clone();
     let f = open_fixture("open_long_ok");
-    let ixs = [ComputeBudgetInstruction::set_compute_unit_limit(400_000), env.close_account_ix(1, o.pubkey()), env.request_ix(1, &f, TIER)];
+    let life = env.life(1).await;
+    let ixs = [ComputeBudgetInstruction::set_compute_unit_limit(400_000), env.close_account_ix(1, o.pubkey(), life), env.request_ix(1, &f, TIER)];
     env.send(&ixs, &[&o]).await.unwrap();
     env.account(1).await
 }
@@ -78,7 +79,8 @@ async fn an_account_cannot_be_finished_in_the_slot_it_was_created_in() {
     assert_eq!(custom_err(env.settle(1, &o, dest, 0, proof).await.unwrap_err()), wrong);
     assert_eq!(custom_err(env.forfeit(1).await.unwrap_err()), wrong);
     assert_eq!(custom_err(env.sweep(1).await.unwrap_err()), wrong);
-    let ix = env.close_account_ix(1, o.pubkey());
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, o.pubkey(), life);
     assert_eq!(custom_err(env.send(&[ix], &[&o]).await.unwrap_err()), wrong);
     assert_eq!(env.slot().await, first, "all of it in the creation slot");
 }

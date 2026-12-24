@@ -110,7 +110,8 @@ impl Env {
 
     /// The owner's close request on a launch market: it reads the anchor, like the out-of-range observation.
     async fn request_close_on(&mut self, id: u64, owner: &solana_sdk::signature::Keypair, l: &Launch) {
-        let ix = with(self.request_close_ix(id, owner.pubkey()), &[l.perps]);
+        let life = self.life(id).await;
+        let ix = with(self.request_close_ix(id, owner.pubkey(), life), &[l.perps]);
         self.send(&[ix], &[owner]).await.unwrap();
     }
 
@@ -398,7 +399,8 @@ async fn a_stale_anchor_refuses_the_close_request() {
     let anchor = env.account(1).await.lo - 1;
     env.launch_at_aged(&l, anchor, anchor, anchor * 9_500 / 10_000, STALE).await;
     let o = env.owner.insecure_clone();
-    let ix = with(env.request_close_ix(1, o.pubkey()), &[l.perps]);
+    let life = env.life(1).await;
+    let ix = with(env.request_close_ix(1, o.pubkey(), life), &[l.perps]);
     fails_with(env.send(&[ix], &[&o]).await, ZkError::StaleAnchor);
     assert_eq!(env.account(1).await.status, Status::Open, "nothing was requested");
 }
@@ -431,7 +433,8 @@ async fn requesting_while_the_anchor_is_stale_and_cranking_afterwards_no_longer_
     let anchor = env.account(1).await.lo - 1;
     env.launch_at_aged(&l, anchor, anchor, anchor * 9_500 / 10_000, STALE).await;
     let o = env.owner.insecure_clone();
-    let ix = with(env.request_close_ix(1, o.pubkey()), &[l.perps]);
+    let life = env.life(1).await;
+    let ix = with(env.request_close_ix(1, o.pubkey(), life), &[l.perps]);
     fails_with(env.send(&[ix], &[&o]).await, ZkError::StaleAnchor);
     // Someone cranks, and the position is observed out of range: the clock predates any request the owner can now make.
     env.step(1).await;
@@ -455,7 +458,8 @@ async fn an_anchor_a_crank_would_roll_refuses_the_close_request() {
     let lo = env.account(1).await.lo;
     env.launch_at_aged(&l, lo, lo / 2, lo / 2, ringside_perps::TWAP_WINDOW_SLOTS).await;
     let o = env.owner.insecure_clone();
-    let ix = with(env.request_close_ix(1, o.pubkey()), &[l.perps]);
+    let life = env.life(1).await;
+    let ix = with(env.request_close_ix(1, o.pubkey(), life), &[l.perps]);
     fails_with(env.send(&[ix], &[&o]).await, ZkError::StaleAnchor);
     assert_eq!(env.account(1).await.status, Status::Open, "nothing was requested");
 }
@@ -470,7 +474,8 @@ async fn a_longer_freshness_bound_does_not_reopen_the_unrolled_anchor() {
     let o = env.owner.insecure_clone();
     for age in [ringside_perps::TWAP_WINDOW_SLOTS, 1_000, max_age] {
         env.launch_at_aged(&l, lo, lo / 2, lo / 2, age).await;
-        let ix = with(env.request_close_ix(1, o.pubkey()), &[l.perps]);
+        let life = env.life(1).await;
+        let ix = with(env.request_close_ix(1, o.pubkey(), life), &[l.perps]);
         fails_with(env.send(&[ix], &[&o]).await, ZkError::StaleAnchor);
         assert_eq!(env.account(1).await.status, Status::Open, "age {age}: nothing was requested");
         env.step(1).await;
@@ -544,14 +549,14 @@ async fn session_holding_account_1(env: &mut Env) -> (solana_sdk::signature::Key
     (key, created)
 }
 
-fn request_close_session_ix(env: &Env, key: Pubkey, created: u64) -> Instruction {
+fn request_close_session_ix(env: &Env, key: Pubkey, created: u64, account_created_slot: u64) -> Instruction {
     use anchor_lang::{InstructionData, ToAccountMetas};
     let session = Pubkey::find_program_address(&[b"zksess", env.owner.pubkey().as_ref(), key.as_ref()], &zk::ID).0;
     Instruction {
         program_id: zk::ID,
         accounts: zk::accounts::SessionPosition { session_key: key, session, market: env.market, account: env.account_key(1) }
             .to_account_metas(None),
-        data: zk::instruction::RequestCloseSession { session_created_slot: created }.data(),
+        data: zk::instruction::RequestCloseSession { session_created_slot: created, account_created_slot }.data(),
     }
 }
 
@@ -563,7 +568,8 @@ async fn sh1_a_stale_anchor_refuses_the_session_close_request() {
     env.step(1).await;
     let anchor = env.account(1).await.lo - 1;
     env.launch_at_aged(&l, anchor, anchor, anchor * 9_500 / 10_000, STALE).await;
-    let ix = with(request_close_session_ix(&env, key.pubkey(), created), &[l.perps]);
+    let life = env.life(1).await;
+    let ix = with(request_close_session_ix(&env, key.pubkey(), created, life), &[l.perps]);
     fails_with(env.send(&[ix], &[&key]).await, ZkError::StaleAnchor);
     assert_eq!(env.account(1).await.status, Status::Open, "nothing was requested");
 
@@ -571,7 +577,8 @@ async fn sh1_a_stale_anchor_refuses_the_session_close_request() {
     env.step(1).await;
     let lo = env.account(1).await.lo;
     env.launch_at_aged(&l, lo, lo / 2, lo / 2, ringside_perps::TWAP_WINDOW_SLOTS).await;
-    let ix = with(request_close_session_ix(&env, key.pubkey(), created), &[l.perps]);
+    let life = env.life(1).await;
+    let ix = with(request_close_session_ix(&env, key.pubkey(), created, life), &[l.perps]);
     fails_with(env.send(&[ix], &[&key]).await, ZkError::StaleAnchor);
     assert_eq!(env.account(1).await.status, Status::Open);
 }
@@ -585,7 +592,8 @@ async fn sh1_crank_then_session_close_starts_the_clock_at_the_request() {
     // The crank (the anchor rolled to the current window, below lo) and then the session's request.
     let anchor = env.account(1).await.lo - 1;
     env.launch_at(&l, anchor, anchor, anchor * 9_500 / 10_000).await;
-    let ix = with(request_close_session_ix(&env, key.pubkey(), created), &[l.perps]);
+    let life = env.life(1).await;
+    let ix = with(request_close_session_ix(&env, key.pubkey(), created, life), &[l.perps]);
     env.send(&[ix], &[&key]).await.unwrap();
     let a = env.account(1).await;
     assert_eq!((a.status, a.out_of_range_since), (Status::PendingClose, a.request_slot));

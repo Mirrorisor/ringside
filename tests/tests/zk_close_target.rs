@@ -275,7 +275,8 @@ async fn pyth_open_and_request_close(env: &mut Env) {
     env.step(1, T0 + 10).await;
     env.inject(feed_key(), chained(T0 + 10, T0 + 9)).await;
     let o = env.owner.insecure_clone();
-    env.send(&[priced(env.request_close_ix(1, o.pubkey()), feed_key())], &[&o]).await.unwrap();
+    let life = env.life(1).await;
+    env.send(&[priced(env.request_close_ix(1, o.pubkey(), life), feed_key())], &[&o]).await.unwrap();
     assert_eq!(env.account(1).await.status, Status::PendingClose);
 }
 
@@ -360,7 +361,8 @@ async fn pyth_close_at_an_unusable_target_reverts_to_open_and_the_owner_can_clos
         env.step(1, T0 + 30).await;
         env.inject(feed_key(), chained(T0 + 30, T0 + 29)).await;
         let o = env.owner.insecure_clone();
-        env.send(&[priced(env.request_close_ix(1, o.pubkey()), feed_key())], &[&o]).await.unwrap();
+        let life = env.life(1).await;
+        env.send(&[priced(env.request_close_ix(1, o.pubkey(), life), feed_key())], &[&o]).await.unwrap();
         assert_eq!(env.account(1).await.status, Status::PendingClose);
         env.step(10, T0 + 40).await;
         let next = Pubkey::new_unique();
@@ -427,7 +429,8 @@ async fn pyth_close_requested_out_of_range_reverts_to_open_with_its_clock_alone(
     let out = ((lo * 100_000_000) >> 64) as i64 - 1_000;
     env.inject(feed_key(), raw_update(FEED, out, 100_000, T0 + 10, T0 + 9, true)).await;
     let o = env.owner.insecure_clone();
-    env.send(&[priced(env.request_close_ix(1, o.pubkey()), feed_key())], &[&o]).await.unwrap();
+    let life = env.life(1).await;
+    env.send(&[priced(env.request_close_ix(1, o.pubkey(), life), feed_key())], &[&o]).await.unwrap();
     let before = env.account(1).await;
     assert!(before.out_of_range_since > 0 && before.close_index == (T0 + 10) as u128, "the request started the clock");
     assert!(!before.close_forfeit_relief(), "a clock started by the request itself gives no relief");
@@ -455,7 +458,8 @@ async fn pyth_close_requested_after_expiry_reverts_to_open() {
     env.step(1, expiry + 10).await;
     env.inject(feed_key(), raw_update(FEED, 100_000_000, 100_000, expiry + 9, expiry + 8, true)).await;
     let o = env.owner.insecure_clone();
-    env.send(&[priced(env.request_close_ix(1, o.pubkey()), feed_key())], &[&o]).await.unwrap();
+    let life = env.life(1).await;
+    env.send(&[priced(env.request_close_ix(1, o.pubkey(), life), feed_key())], &[&o]).await.unwrap();
     let before = env.account(1).await;
     assert!(before.closed_ts > before.range_expiry && !before.close_forfeit_relief());
     env.step(10, expiry + 20).await;
@@ -687,11 +691,12 @@ async fn session_request(env: &mut Env, s: &Sess) {
 /// `request_close_session` for account 1, priced from the pinned feed account.
 async fn session_close(env: &mut Env, s: &Sess) -> Result<(), solana_program_test::BanksClientError> {
     use anchor_lang::{InstructionData, ToAccountMetas};
+    let account_created_slot = env.life(1).await;
     let ix = Instruction {
         program_id: zk::ID,
         accounts: zk::accounts::SessionPosition { session_key: s.key.pubkey(), session: s.session, market: env.market, account: env.account_key(1) }
             .to_account_metas(None),
-        data: zk::instruction::RequestCloseSession { session_created_slot: s.created }.data(),
+        data: zk::instruction::RequestCloseSession { session_created_slot: s.created, account_created_slot }.data(),
     };
     env.send(&[priced(ix, feed_key())], &[&s.key]).await
 }

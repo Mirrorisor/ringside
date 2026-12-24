@@ -280,7 +280,8 @@ async fn l_rent_done_account_can_be_closed_and_the_rent_returns_to_the_owner() {
     let rent = env.ctx.banks_client.get_account(key).await.unwrap().unwrap().lamports;
     assert!(rent > 0);
     let before = env.ctx.banks_client.get_balance(o.pubkey()).await.unwrap();
-    let ix = env.close_account_ix(1, o.pubkey());
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, o.pubkey(), life);
     env.send(&[ix], &[&o]).await.unwrap();
     assert!(env.ctx.banks_client.get_account(key).await.unwrap().is_none());
     assert_eq!(env.ctx.banks_client.get_balance(o.pubkey()).await.unwrap(), before + rent, "SAFE: {rent} lamports returned");

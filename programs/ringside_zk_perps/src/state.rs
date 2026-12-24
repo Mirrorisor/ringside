@@ -82,8 +82,8 @@ pub const ZK_REFRESHER_SEED: &[u8] = b"zkrefresher";
 /// A refresh delegate for one position (`["zkrefresher", account]`). The delegate may call
 /// `refresh_delegated`, which moves the range only, and nothing else: it cannot request a close, settle or
 /// move money. It still needs the position's opening to make the proof, which the owner hands over off chain.
-/// `commitment` pins the delegation to the position it was set for, so a new position opened later at the
-/// same address (same `account_id`) does not inherit it.
+/// `commitment` and `account_created_slot` pin the delegation to the position it was set for: a position
+/// opened later at the same address (same `account_id`) has its own.
 #[account]
 #[derive(InitSpace)]
 pub struct ZkRefresher {
@@ -92,6 +92,10 @@ pub struct ZkRefresher {
     pub refresher: Pubkey,
     pub commitment: [u8; 32],
     pub bump: u8,
+    /// The position account's `created_slot` when the delegate was set: the delegation applies to that account only.
+    pub account_created_slot: u64,
+    /// Zeroed; room for later fields without a resize.
+    pub _reserved: [u8; 32],
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, PartialEq, Eq, Debug, InitSpace)]
@@ -510,6 +514,8 @@ pub enum ZkError {
     SessionAmountTooHigh,
     #[msg("this session was written by a newer program version")]
     SessionUnknownVersion,
+    #[msg("the instruction names another creation slot than this account's; read the account again")]
+    AccountStale,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every

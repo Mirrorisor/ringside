@@ -619,16 +619,24 @@ pub fn settle_fixture(name: &str) -> (u64, ZkProof) {
 }
 
 impl Env {
-    pub fn request_close_ix(&self, id: u64, signer: Pubkey) -> Instruction {
+    /// The creation slot of account `id` as stored (`created_slot`), or 0 when there is no account to name.
+    pub async fn life(&mut self, id: u64) -> u64 {
+        let key = self.account_key(id);
+        let acc = self.ctx.banks_client.get_account(key).await.unwrap();
+        acc.and_then(|a| ZkAccount::try_deserialize(&mut a.data.as_slice()).ok()).map_or(0, |a| a.created_slot)
+    }
+
+    pub fn request_close_ix(&self, id: u64, signer: Pubkey, account_created_slot: u64) -> Instruction {
         Instruction {
             program_id: zk::ID,
             accounts: zk::accounts::RequestClose { owner: signer, market: self.market, account: self.account_key(id) }.to_account_metas(None),
-            data: zk::instruction::RequestClose {}.data(),
+            data: zk::instruction::RequestClose { account_created_slot }.data(),
         }
     }
 
     pub async fn request_close(&mut self, id: u64, signer: &Keypair) -> Result<(), BanksClientError> {
-        let ix = self.request_close_ix(id, signer.pubkey());
+        let life = self.life(id).await;
+        let ix = self.request_close_ix(id, signer.pubkey(), life);
         self.send(&[ix], &[signer]).await
     }
 
@@ -797,11 +805,11 @@ impl Env {
 // ---- audit fixes: close_account ----
 
 impl Env {
-    pub fn close_account_ix(&self, id: u64, signer: Pubkey) -> Instruction {
+    pub fn close_account_ix(&self, id: u64, signer: Pubkey, account_created_slot: u64) -> Instruction {
         Instruction {
             program_id: zk::ID,
             accounts: zk::accounts::CloseAccount { owner: signer, account: self.account_key(id) }.to_account_metas(None),
-            data: zk::instruction::CloseAccount {}.data(),
+            data: zk::instruction::CloseAccount { account_created_slot }.data(),
         }
     }
 }

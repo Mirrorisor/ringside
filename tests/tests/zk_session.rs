@@ -218,10 +218,11 @@ async fn request_close(env: &mut Env, key: &Keypair, session_owner: Pubkey) -> R
     // A session that does not exist has no creation slot to name; any value reaches the account check.
     let acc = env.ctx.banks_client.get_account(session_key_of(&session_owner, &key.pubkey())).await.unwrap();
     let created = acc.map(|a| ZkSession::try_deserialize(&mut a.data.as_slice()).unwrap().created_slot).unwrap_or(0);
+    let account_created_slot = env.life(1).await;
     let ix = Instruction {
         program_id: zk::ID,
         accounts: position_accounts(env, key.pubkey(), session_owner, 1),
-        data: zk::instruction::RequestCloseSession { session_created_slot: created }.data(),
+        data: zk::instruction::RequestCloseSession { session_created_slot: created, account_created_slot }.data(),
     };
     env.send(&[ix], &[key]).await
 }
@@ -524,20 +525,23 @@ async fn the_session_key_cannot_use_owner_only_instructions() {
     let k = key.pubkey();
 
     // The plain owner instructions take the owner as signer; the session key is refused by them all.
-    let ix = env.request_close_ix(1, k);
+    let life = env.life(1).await;
+    let ix = env.request_close_ix(1, k, life);
     assert!([HAS_ONE, SEEDS].contains(&custom_err(env.send(&[ix], &[&key]).await.unwrap_err())));
     let f = refresh_fixture();
     let ix = env.refresh_ix(1, k, f.lo, f.hi, f.i_now, f.proof);
     assert!([HAS_ONE, SEEDS].contains(&custom_err(env.send(&[ix], &[&key]).await.unwrap_err())));
-    let ix = env.close_account_ix(1, k);
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, k, life);
     assert!([HAS_ONE, SEEDS].contains(&custom_err(env.send(&[ix], &[&key]).await.unwrap_err())));
     let account = env.account_key(1);
     let entry = Pubkey::find_program_address(&[b"zkrefresher", account.as_ref()], &zk::ID).0;
+    let account_created_slot = env.life(1).await;
     let ix = Instruction {
         program_id: zk::ID,
         accounts: zk::accounts::SetRefresher { owner: k, account, refresher_entry: entry, system_program: system_program::ID }
             .to_account_metas(None),
-        data: zk::instruction::SetRefresher { refresher: k }.data(),
+        data: zk::instruction::SetRefresher { refresher: k, account_created_slot }.data(),
     };
     assert!([HAS_ONE, SEEDS].contains(&custom_err(env.send(&[ix], &[&key]).await.unwrap_err())));
     // LP capital is the authority's only.
@@ -640,7 +644,8 @@ async fn a_reused_account_address_carries_its_own_opener() {
     settle(&mut env, &key, dest).await.unwrap();
     // The owner closes it and opens the same account number again: no opener, and another creation slot.
     env.set_mark(TEST_MARK_Q64).await;
-    let close = env.close_account_ix(1, o.pubkey());
+    let life = env.life(1).await;
+    let close = env.close_account_ix(1, o.pubkey(), life);
     let f = open_fixture("open_long_ok");
     let request = env.request_ix(1, &f, TIER);
     env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), close, request], &[&o]).await.unwrap();
@@ -822,7 +827,8 @@ async fn c1_owner_opened_accounts_have_no_opener_through_the_whole_lifecycle() {
     let dest = env.owner_usdc;
     env.send(&[ComputeBudgetInstruction::set_compute_unit_limit(400_000), env.settle_ix(1, o.pubkey(), dest, p, proof)], &[&o]).await.unwrap();
     assert_eq!(env.account(1).await.status, Status::Done);
-    let ix = env.close_account_ix(1, o.pubkey());
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, o.pubkey(), life);
     env.send(&[ix], &[&o]).await.unwrap();
     assert!(env.ctx.banks_client.get_account(env.account_key(1)).await.unwrap().is_none());
 }
@@ -851,7 +857,8 @@ async fn c1_a_session_opened_account_keeps_its_opener_through_the_whole_lifecycl
     assert_eq!(account_len(&mut env, 1).await, 8 + ZkAccount::INIT_SPACE);
     // The owner closes it and the rent comes back.
     let ow = env.owner.insecure_clone();
-    let ix = env.close_account_ix(1, ow.pubkey());
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, ow.pubkey(), life);
     env.send(&[ix], &[&ow]).await.unwrap();
     assert!(env.ctx.banks_client.get_account(env.account_key(1)).await.unwrap().is_none());
 }
@@ -1498,7 +1505,8 @@ async fn refunds_the_owner_not_the_float(env: &mut Env, key: &Keypair, caller: &
     assert_eq!(opener(env, 1).await, opened_by);
     env.assert_ledger().await;
     let o = env.owner.insecure_clone();
-    let ix = env.close_account_ix(1, o.pubkey());
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, o.pubkey(), life);
     env.send(&[ix], &[&o]).await.unwrap();
     assert!(env.ctx.banks_client.get_account(env.account_key(1)).await.unwrap().is_none());
 }
@@ -1748,4 +1756,31 @@ async fn a_session_of_an_unknown_version_is_refused() {
     assert_eq!(custom_err(env.send(&[ix], &[&o]).await.unwrap_err()), unknown);
     let ix = disable_ix(o.pubkey(), o.pubkey(), key.pubkey(), read_created(&mut env, &key).await);
     assert_eq!(custom_err(env.send(&[ix], &[&o]).await.unwrap_err()), unknown);
+}
+
+/// A session's close request names the position's creation slot as well as the session's.
+#[tokio::test]
+async fn a_session_close_request_names_the_account_it_is_for() {
+    let mut env = setup().await;
+    env.ready().await;
+    let t = terms(&env);
+    let key = create(&mut env, &t).await.unwrap();
+    open(&mut env, &key, 1, TIER).await.unwrap();
+    env.warp(10).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    env.fill(1).await.unwrap();
+    let o = env.owner.pubkey();
+    let session = env.ctx.banks_client.get_account(session_key_of(&o, &key.pubkey())).await.unwrap().unwrap();
+    let created = ZkSession::try_deserialize(&mut session.data.as_slice()).unwrap().created_slot;
+    let life = env.life(1).await;
+    for (named, expected) in [(life + 1, Some(code(ZkError::AccountStale))), (life, None)] {
+        let ix = Instruction {
+            program_id: zk::ID,
+            accounts: position_accounts(&env, key.pubkey(), o, 1),
+            data: zk::instruction::RequestCloseSession { session_created_slot: created, account_created_slot: named }.data(),
+        };
+        let got = env.send(&[ix], &[&key]).await.err().map(custom_err);
+        assert_eq!(got, expected);
+    }
+    assert_eq!(env.account(1).await.status, Status::PendingClose);
 }

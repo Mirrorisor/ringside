@@ -1778,18 +1778,21 @@ async fn close_account_returns_the_rent_of_a_done_account_to_the_owner_only() {
     env.closed_at(TEST_MARK_Q64 * 11_000 / 10_000).await;
     let o = env.owner.insecure_clone();
     // not Done yet
-    let ix = env.close_account_ix(1, o.pubkey());
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, o.pubkey(), life);
     let e = env.send(&[ix], &[&o]).await.unwrap_err();
     assert_eq!(custom_err(e), code(ZkError::WrongStatus));
     env.settle(1, &o, env.owner_usdc, p, proof).await.unwrap();
     // another wallet cannot close it
     let thief = Keypair::new();
-    let ix = env.close_account_ix(1, thief.pubkey());
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, thief.pubkey(), life);
     assert!(env.send(&[ix], &[&thief]).await.is_err());
     let key = env.account_key(1);
     let rent = env.ctx.banks_client.get_account(key).await.unwrap().unwrap().lamports;
     let before = env.ctx.banks_client.get_balance(o.pubkey()).await.unwrap();
-    let ix = env.close_account_ix(1, o.pubkey());
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, o.pubkey(), life);
     env.send(&[ix], &[&o]).await.unwrap();
     assert!(env.ctx.banks_client.get_account(key).await.unwrap().is_none(), "account gone");
     let after = env.ctx.banks_client.get_balance(o.pubkey()).await.unwrap();

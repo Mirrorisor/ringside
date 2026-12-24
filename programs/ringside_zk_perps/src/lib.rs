@@ -575,8 +575,9 @@ pub mod ringside_zk_perps {
     /// Owner only: lets `refresher` move this position's range with `refresh_delegated`, for example a
     /// keeper that refreshes while the owner is offline. One delegate per position; call again to replace it
     /// after `clear_refresher`. The delegate gets no other power over the position.
-    pub fn set_refresher(ctx: Context<SetRefresher>, refresher: Pubkey) -> Result<()> {
+    pub fn set_refresher(ctx: Context<SetRefresher>, refresher: Pubkey, account_created_slot: u64) -> Result<()> {
         let a = &ctx.accounts.account;
+        require_account(a, account_created_slot)?;
         a.require_current_proof()?;
         require!(refresher != a.owner, ZkError::RefresherIsOwner);
         require!(matches!(a.status, Status::PendingOpen | Status::Open), ZkError::WrongStatus);
@@ -586,18 +587,22 @@ pub mod ringside_zk_perps {
         r.refresher = refresher;
         r.commitment = a.commitment;
         r.bump = ctx.bumps.refresher_entry;
+        r.account_created_slot = a.created_slot;
         Ok(())
     }
 
-    /// Owner only: removes the delegate and returns the rent. Works after the position is closed too.
-    pub fn clear_refresher(_ctx: Context<ClearRefresher>) -> Result<()> {
+    /// Owner only: removes the delegate and returns the rent. Works after the position is closed too, so it does not load the position:
+    /// `account_created_slot` is checked against the one the entry recorded.
+    pub fn clear_refresher(ctx: Context<ClearRefresher>, account_created_slot: u64) -> Result<()> {
+        require!(ctx.accounts.refresher_entry.account_created_slot == account_created_slot, ZkError::AccountStale);
         Ok(())
     }
 
     /// The position's refresh delegate only: the same as `refresh`. The proof still binds the position's
     /// owner, account, `seq` and terms, so it is exactly the proof the owner would have sent.
     pub fn refresh_delegated(ctx: Context<RefreshDelegated>, lo: u128, hi: u128, i_proof: u128, proof: ZkProof) -> Result<()> {
-        require!(ctx.accounts.refresher_entry.commitment == ctx.accounts.account.commitment, ZkError::RefresherStale);
+        let (entry, a) = (&ctx.accounts.refresher_entry, &ctx.accounts.account);
+        require!(entry.commitment == a.commitment && entry.account_created_slot == a.created_slot, ZkError::RefresherStale);
         let key = ctx.accounts.account.key();
         do_refresh(&mut ctx.accounts.market, &mut ctx.accounts.account, key, ctx.remaining_accounts, lo, hi, i_proof, &proof)
     }
@@ -608,7 +613,8 @@ pub mod ringside_zk_perps {
     /// exit look like an early one. A price the source cannot give right now is skipped (stale; on Pyth also an unusable update in the pinned
     /// feed account); any other price error fails the request. On a launch (`PerpsMarket`) market an anchor that is stale or not yet rolled to the
     /// current TWAP window fails with `StaleAnchor` instead: crank the perps market in the same transaction first.
-    pub fn request_close(ctx: Context<RequestClose>) -> Result<()> {
+    pub fn request_close(ctx: Context<RequestClose>, account_created_slot: u64) -> Result<()> {
+        require_account(&ctx.accounts.account, account_created_slot)?;
         do_request_close(&ctx.accounts.market, &mut ctx.accounts.account, ctx.remaining_accounts)
     }
 
@@ -843,8 +849,8 @@ pub mod ringside_zk_perps {
     }
 
     /// Owner only: closes a `Done` account and returns its rent to the owner (the `account_id` can be reused).
-    pub fn close_account(_ctx: Context<CloseAccount>) -> Result<()> {
-        Ok(())
+    pub fn close_account(ctx: Context<CloseAccount>, account_created_slot: u64) -> Result<()> {
+        require_account(&ctx.accounts.account, account_created_slot)
     }
 
     /// Owner only: creates the owner's keyring (`["zkkeyring", owner]`) with its salt, sealed secrets and 1 to
@@ -1110,8 +1116,9 @@ pub mod ringside_zk_perps {
     /// The session key only, while the session lasts: `request_close` for a position of the owner's that the session may manage. It runs
     /// `request_close`'s own body, so pass the market's price account the same way: the request updates the out-of-range clock, and on a
     /// launch market a stale anchor fails with `StaleAnchor`.
-    pub fn request_close_session(ctx: Context<SessionPosition>, session_created_slot: u64) -> Result<()> {
+    pub fn request_close_session(ctx: Context<SessionPosition>, session_created_slot: u64, account_created_slot: u64) -> Result<()> {
         check_session_action(&ctx.accounts.session, &ctx.accounts.market, &ctx.accounts.account, session_created_slot)?;
+        require_account(&ctx.accounts.account, account_created_slot)?;
         // A close request needs no proof, so the key alone could make it: only for what this session opened, `manage_all` or not.
         ctx.accounts.session.check_opener(&ctx.accounts.session.key(), &ctx.accounts.account)?;
         do_request_close(&ctx.accounts.market, &mut ctx.accounts.account, ctx.remaining_accounts)
@@ -1186,6 +1193,13 @@ pub struct InitMarket<'info> {
     pub vault: Account<'info, TokenAccount>,
     pub token_program: Program<'info, Token>,
     pub system_program: Program<'info, System>,
+}
+
+/// For the instructions that act on a position without a proof: `named` is the creation slot the signer read on the account, so what
+/// was signed for one use of an address applies to that use only.
+fn require_account(a: &ZkAccount, named: u64) -> Result<()> {
+    require!(a.created_slot == named, ZkError::AccountStale);
+    Ok(())
 }
 
 #[derive(Accounts)]

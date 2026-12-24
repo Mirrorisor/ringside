@@ -119,7 +119,7 @@ fn refresher_key(env: &Env) -> Pubkey {
     Pubkey::find_program_address(&[b"zkrefresher", env.account_key(1).as_ref()], &zk::ID).0
 }
 
-fn set_refresher_ix(env: &Env, refresher: Pubkey) -> Instruction {
+fn set_refresher_ix(env: &Env, refresher: Pubkey, account_created_slot: u64) -> Instruction {
     Instruction {
         program_id: zk::ID,
         accounts: zk::accounts::SetRefresher {
@@ -129,7 +129,7 @@ fn set_refresher_ix(env: &Env, refresher: Pubkey) -> Instruction {
             system_program: system_program::ID,
         }
         .to_account_metas(None),
-        data: zk::instruction::SetRefresher { refresher }.data(),
+        data: zk::instruction::SetRefresher { refresher, account_created_slot }.data(),
     }
 }
 
@@ -158,6 +158,8 @@ async fn plant_delegate(env: &mut Env, delegate: Pubkey) {
         refresher: delegate,
         commitment: env.account(1).await.commitment,
         bump,
+        account_created_slot: env.life(1).await,
+        _reserved: [0; 32],
     };
     let mut data = Vec::new();
     e.try_serialize(&mut data).unwrap();
@@ -193,12 +195,13 @@ async fn outdated_account_refuses_every_proof_and_timing_instruction() {
         let mut env = retired_at(status, how).await;
         let (o, a) = (env.owner.insecure_clone(), env.authority.insecure_clone());
         let (delegate, none) = (Keypair::new(), Keypair::new().pubkey());
-        let set = set_refresher_ix(&env, none);
+        let life = env.life(1).await;
+        let set = set_refresher_ix(&env, none, life);
         let calls: Vec<(&str, Instruction, Vec<&Keypair>)> = vec![
             ("set_refresher", set, vec![&o]),
             ("refresh", env.refresh_ix(1, o.pubkey(), rf.lo, rf.hi, rf.i_now, rf.proof), vec![&o]),
             ("refresh_delegated", refresh_delegated_ix(&env, delegate.pubkey()), vec![&delegate]),
-            ("request_close", env.request_close_ix(1, o.pubkey()), vec![&o]),
+            ("request_close", env.request_close_ix(1, o.pubkey(), life), vec![&o]),
             ("fill_close", env.fill_close_ix(1), vec![]),
             ("settle", env.settle_ix(1, o.pubkey(), env.owner_usdc, win, settle_proof), vec![&o]),
             ("mark_out_of_range", env.oor_ix(1), vec![]),
@@ -341,7 +344,8 @@ async fn owner_refund_amount_by_status() {
         env.assert_ledger().await;
 
         // The rent comes back as usual, and the address can be used again, now under the current version.
-        let ix = env.close_account_ix(1, o.pubkey());
+        let life = env.life(1).await;
+        let ix = env.close_account_ix(1, o.pubkey(), life);
         env.send(&[ix], &[&o]).await.unwrap();
         env.warp(1).await;
         env.set_mark(TEST_MARK_Q64).await;
@@ -621,17 +625,20 @@ async fn clear_refresher_and_close_account_work_as_before() {
     let mut env = outdated_at(Status::Open).await;
     let o = env.owner.insecure_clone();
     plant_delegate(&mut env, Pubkey::new_unique()).await;
+    let account_created_slot = env.life(1).await;
     let ix = Instruction {
         program_id: zk::ID,
         accounts: zk::accounts::ClearRefresher { owner: o.pubkey(), refresher_entry: refresher_key(&env) }.to_account_metas(None),
-        data: zk::instruction::ClearRefresher {}.data(),
+        data: zk::instruction::ClearRefresher { account_created_slot }.data(),
     };
     env.send(&[ix], &[&o]).await.unwrap();
-    let ix = env.close_account_ix(1, o.pubkey());
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, o.pubkey(), life);
     let e = env.send(&[ix], &[&o]).await.unwrap_err();
     assert_eq!(custom_err(e), code(ZkError::WrongStatus), "not before the refund");
     env.refund_outdated(1, &o).await.unwrap();
     tick(&mut env).await;
-    let ix = env.close_account_ix(1, o.pubkey());
+    let life = env.life(1).await;
+    let ix = env.close_account_ix(1, o.pubkey(), life);
     env.send(&[ix], &[&o]).await.unwrap();
 }
