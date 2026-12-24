@@ -3,3 +3,4 @@ mock-metaplex/Cargo.lock
 ledger/
 *.log
 ledger-wallet.json
+mock-pyth-receiver/target/

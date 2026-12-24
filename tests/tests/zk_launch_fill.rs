@@ -501,3 +501,105 @@ async fn crank_then_close_passes_with_the_oldest_anchor_a_crank_leaves() {
     let a = env.account(1).await;
     assert_eq!((a.status, a.out_of_range_since), (Status::PendingClose, 0), "in range on the current anchor: no clock");
 }
+
+// ---- S-H1: a session's close request on a launch market follows the same anchor rule as the owner's ----
+
+/// The owner grants a session (this market, tier cap TIER) to a new key and account 1 is marked as opened by it (the opener tail),
+/// so the session may ask to close it. Returns the key and the session's creation slot.
+async fn session_holding_account_1(env: &mut Env) -> (solana_sdk::signature::Keypair, u64) {
+    use anchor_lang::{AccountDeserialize, InstructionData, ToAccountMetas};
+    let key = solana_sdk::signature::Keypair::new();
+    let o = env.owner.insecure_clone();
+    let session = Pubkey::find_program_address(&[b"zksess", o.pubkey().as_ref(), key.pubkey().as_ref()], &zk::ID).0;
+    let float_account = Pubkey::find_program_address(&[b"zksessfloat", session.as_ref()], &zk::ID).0;
+    let expiry_slot = env.slot().await + 10_000;
+    let ix = Instruction {
+        program_id: zk::ID,
+        accounts: zk::accounts::CreateSession {
+            owner: o.pubkey(),
+            session,
+            mint: mint_key(),
+            float_account,
+            owner_usdc: env.owner_usdc,
+            token_program: spl_token::ID,
+            system_program: solana_sdk::system_program::ID,
+        }
+        .to_account_metas(None),
+        data: zk::instruction::CreateSession {
+            session_key: key.pubkey(),
+            markets: vec![env.market],
+            max_tier_index: TIER,
+            max_opens: 1,
+            max_per_open: 100_000 * USDC,
+            expiry_slot,
+            float: USDC,
+            manage_all: false,
+        }
+        .data(),
+    };
+    env.send(&[ix], &[&o]).await.unwrap();
+    let acc = env.ctx.banks_client.get_account(session).await.unwrap().unwrap();
+    let created = zk::ZkSession::try_deserialize(&mut acc.data.as_slice()).unwrap().created_slot;
+    let at = env.account_key(1);
+    let mut a = env.ctx.banks_client.get_account(at).await.unwrap().unwrap();
+    a.data.resize(zk::OPENER_TAIL_AT + zk::OPENER_TAIL_LEN, 0);
+    a.data[zk::OPENER_TAIL_AT..zk::OPENER_TAIL_AT + 32].copy_from_slice(session.as_ref());
+    a.data[zk::OPENER_TAIL_AT + 32..].copy_from_slice(&created.to_le_bytes());
+    a.lamports += SOL / 100;
+    env.ctx.set_account(&at, &a.into());
+    (key, created)
+}
+
+fn request_close_session_ix(env: &Env, key: Pubkey, created: u64) -> Instruction {
+    use anchor_lang::{InstructionData, ToAccountMetas};
+    let session = Pubkey::find_program_address(&[b"zksess", env.owner.pubkey().as_ref(), key.as_ref()], &zk::ID).0;
+    Instruction {
+        program_id: zk::ID,
+        accounts: zk::accounts::SessionPosition { session_key: key, session, market: env.market, account: env.account_key(1) }
+            .to_account_metas(None),
+        data: zk::instruction::RequestCloseSession { session_created_slot: created }.data(),
+    }
+}
+
+#[tokio::test]
+async fn sh1_a_stale_anchor_refuses_the_session_close_request() {
+    let mut env = setup().await;
+    let l = open_launch_position(&mut env).await;
+    let (key, created) = session_holding_account_1(&mut env).await;
+    env.step(1).await;
+    let anchor = env.account(1).await.lo - 1;
+    env.launch_at_aged(&l, anchor, anchor, anchor * 9_500 / 10_000, STALE).await;
+    let ix = with(request_close_session_ix(&env, key.pubkey(), created), &[l.perps]);
+    fails_with(env.send(&[ix], &[&key]).await, ZkError::StaleAnchor);
+    assert_eq!(env.account(1).await.status, Status::Open, "nothing was requested");
+
+    // An anchor a crank in this slot would roll is refused too.
+    env.step(1).await;
+    let lo = env.account(1).await.lo;
+    env.launch_at_aged(&l, lo, lo / 2, lo / 2, ringside_perps::TWAP_WINDOW_SLOTS).await;
+    let ix = with(request_close_session_ix(&env, key.pubkey(), created), &[l.perps]);
+    fails_with(env.send(&[ix], &[&key]).await, ZkError::StaleAnchor);
+    assert_eq!(env.account(1).await.status, Status::Open);
+}
+
+#[tokio::test]
+async fn sh1_crank_then_session_close_starts_the_clock_at_the_request() {
+    let mut env = setup().await;
+    let l = open_launch_position(&mut env).await;
+    let (key, created) = session_holding_account_1(&mut env).await;
+    env.step(1).await;
+    // The crank (the anchor rolled to the current window, below lo) and then the session's request.
+    let anchor = env.account(1).await.lo - 1;
+    env.launch_at(&l, anchor, anchor, anchor * 9_500 / 10_000).await;
+    let ix = with(request_close_session_ix(&env, key.pubkey(), created), &[l.perps]);
+    env.send(&[ix], &[&key]).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.out_of_range_since), (Status::PendingClose, a.request_slot));
+    env.step(1).await;
+    env.send(&[with(env.oor_ix(1), &[l.perps])], &[]).await.unwrap();
+    env.step(test_params().grace_slots).await;
+    env.launch_at(&l, anchor, anchor, anchor * 9_500 / 10_000).await;
+    env.send(&[with(env.forfeit_ix(1, env.authority_usdc), &[l.perps])], &[]).await.unwrap();
+    let a = env.account(1).await;
+    assert_eq!((a.status, a.forfeit_penalty_bps), (Status::Forfeited, test_params().forfeit_penalty_bps));
+}

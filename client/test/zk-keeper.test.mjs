@@ -1136,3 +1136,91 @@ test("keeper memory: scan cursors and alerts are dropped once the clock stops or
   assert.deepEqual([...mem.scanned.keys()].sort(), [`5:${running.address.toBase58()}:9000`, `6:${stopped.address.toBase58()}:9000`].sort());
   assert.deepEqual([...mem.alerted.keys()], [`5:${pending.address.toBase58()}`]);
 });
+
+// ---- outdated positions (opened under an earlier proof version) -------------------------------------------------------------------
+import { accountView } from "../dist/zk/keeper.js";
+import { proofOfIdl, proofOutdated } from "../dist/zk/proofid.js";
+import { refundOutdatedIx, claimPda, accountPda, marketPda, vaultPda } from "../dist/zk/program.js";
+
+const rawAcct = (o = {}) => ({
+  owner: other, accountId: 1n, status: { open: {} }, requestSlot: 0, graceSlots: 300, outOfRangeSince: 0, oorPriceSlot: 0, rangeExpiry: 0,
+  lo: 1n, hi: 2n, closedTs: 0, claimWindowSecs: 1000, settleWindowSecs: 500, closeMarkQ64: 0n, closeIndex: 0n, ...o,
+});
+
+test("the current proofs come from the IDL, and an account that differs in the version or the keys is outdated", () => {
+  const cur = proofOfIdl(kProgram.idl);
+  assert.deepEqual(cur, proofOfIdl(kIdl), "camel-cased or not");
+  const recorded = JSON.parse(rfs(new URL("../../zk/spec/proof-versions.json", import.meta.url))).at(-1);
+  assert.deepEqual(cur, { version: recorded.version, fingerprint: recorded.sha256.slice(0, 16) });
+  const keys = [...Buffer.from(cur.fingerprint, "hex")], others = [...keys.slice(0, 7), keys[7] ^ 1];
+  const outdated = (proofVersion, keysFingerprint, current = cur) => accountView(other, rawAcct({ proofVersion, keysFingerprint }), current).outdated;
+  const v = cur.version, next = v + 1;
+  assert.deepEqual([outdated(v, keys), outdated(v, others), outdated(next, keys), outdated(0, Array(8).fill(0))], [false, true, true, true]);
+  // An IDL without the constants or the fields says nothing about it, and the program decides.
+  assert.equal(proofOfIdl({}), undefined);
+  assert.equal(proofOfIdl({ constants: kIdl.constants.filter((c) => c.name === "PROOF_VERSION") }), undefined);
+  assert.deepEqual([outdated(next, others, null), proofOutdated({}, cur)], [false, false]);
+});
+
+test("an outdated position is only ever refunded, and only once anyone may", () => {
+  const now = 1_000_100;
+  const refund = ["refundOutdated"];
+  const at = (a, o = {}) => forAcct(st({ accounts: [a], resolveStuck: true, ...o }), a);
+  // A pending open: at once, whatever the ring says and with no fresh mark.
+  assert.deepEqual(at(acct("PendingOpen", { requestSlot: 9_999, outdated: true })), refund);
+  assert.deepEqual(at(acct("PendingOpen", { requestSlot: 1, outdated: true }), { ext: undefined, mark: 0n }), refund);
+  // Open: strictly after the range expiry plus the claim window (1,000 s), never observed, defended or forfeited before.
+  const open = (rangeExpiry) => acct("Open", { lo: 101n * Q, outOfRangeSince: 100, oorPriceSlot: 9_980, closeIndex: 5n, rangeExpiry, outdated: true });
+  assert.deepEqual(at(open(now - 1000)), []);
+  assert.deepEqual(at(open(now - 1001)), refund);
+  // Forfeited: strictly after closed_ts plus the claim window alone. Closing or closed: plus the longer of the two windows.
+  for (const settleWindowSecs of [500, 5000]) {
+    const a = (closedTs) => acct("Forfeited", { closedTs, outdated: true, claimWindowSecs: 1000, settleWindowSecs });
+    assert.deepEqual([at(a(now - 1000)), at(a(now - 1001))], [[], refund]);
+  }
+  for (const status of ["PendingClose", "Closed"]) {
+    for (const w of [{ claimWindowSecs: 1000, settleWindowSecs: 500 }, { claimWindowSecs: 500, settleWindowSecs: 1000 }]) {
+      const a = (closedTs) => acct(status, { closedTs, rangeExpiry: 0, outdated: true, ...w });
+      assert.deepEqual(at(a(now - 1000)), [], `${status}: a current account would be swept or filled here`);
+      assert.deepEqual(at(a(now - 1001)), refund, status);
+    }
+  }
+  assert.deepEqual(at(acct("Done", { outdated: true })), []);
+  // Its neighbours are played as usual.
+  const cur = acct("Closed", { closedTs: 0 });
+  const old = acct("Closed", { closedTs: 0, outdated: true });
+  const plan = planActions(st({ accounts: [old, cur] }));
+  assert.deepEqual(plan.map((x) => [x.kind, x.account.equals(old.address)]), [["refundOutdated", true], ["sweep", false]]);
+});
+
+test("an outdated pending open is not reported as a late fill", () => {
+  const late = (o) => overdueOpens({ slot: 10_000, market: market(), accounts: [acct("PendingOpen", { requestSlot: 100, ...o })] }).length;
+  assert.deepEqual([late({}), late({ outdated: true })], [1, 0]);
+});
+
+test("an outdated request never asks for a Pyth push", () => {
+  const s = (o) => ({ slot: 10_000, now: 1_000_100, markets: new Map([[5, pythView()]]), accounts: new Map([[5, [acct("PendingClose", { requestSlot: 9_900, closedTs: 1_000_095, ...o })]]]) });
+  assert.equal(feedsNeedingPush(s({})).length, 1);
+  assert.deepEqual(feedsNeedingPush(s({ outdated: true })), []);
+});
+
+test("refundOutdatedIx matches the program's accounts, and the keeper sends it to the owner's associated token account", async () => {
+  const [owner, usdcMint, caller] = [0, 1, 2].map(() => Keypair.generate().publicKey);
+  const id = kProgram.programId, m = marketPda(id, 5);
+  const ownerUsdc = getAssociatedTokenAddressSync(usdcMint, owner);
+  const want = [caller, m, accountPda(id, m, owner, 1n), vaultPda(id, m), usdcMint, ownerUsdc, claimPda(id, m, owner)].map((k) => k.toBase58());
+  const [ix] = await refundOutdatedIx(kProgram, { owner, marketId: 5, accountId: 1n, caller, usdcMint, ownerUsdc });
+  const spec = kIdl.instructions.find((i) => i.name === "refund_outdated");
+  assert.deepEqual(spec.accounts.map((a) => a.name), ["caller", "market", "account", "vault", "usdc_mint", "owner_usdc", "claim", "token_program", "system_program"]);
+  assert.deepEqual(ix.keys.map((k) => [k.isSigner, k.isWritable]), spec.accounts.map((a) => [!!a.signer, !!a.writable]));
+  assert.deepEqual(ix.keys.slice(0, 7).map((k) => k.pubkey.toBase58()), want);
+  assert.equal(kProgram.coder.instruction.decode(Buffer.from(ix.data)).name, "refundOutdated");
+
+  // On a Pyth market too: no Hermes and no price account.
+  const a = acct("Closed", { owner, accountId: 1n, outdated: true });
+  const market = { ...pythView(), usdcMint };
+  const ixs = await buildAction(kProgram, market, act("refundOutdated", a), accMap(a), { ...pythCtx(null).c, signer: caller });
+  assert.equal(ixs.length, 1);
+  assert.deepEqual(ixs[0].keys.slice(0, 7).map((k) => k.pubkey.toBase58()), want);
+  assert.equal(ixs[0].keys.length, spec.accounts.length);
+});

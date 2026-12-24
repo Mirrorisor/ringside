@@ -122,6 +122,31 @@
   "6051": "RefundAccountNotOwners",
   "6052": "NotPendingMarketAuthority",
   "6053": "MarketPaused",
-  "6054": "FillEvidenceAvailable"
+  "6054": "FillEvidenceAvailable",
+  "6055": "ProofOutdated",
+  "6056": "ProofNotOutdated"
+ },
+ "ringside_vaults": {
+  "6000": "BadMandate",
+  "6001": "BadFees",
+  "6002": "NotFlat",
+  "6003": "ZeroAmount",
+  "6004": "MathOverflow",
+  "6005": "Unauthorized",
+  "6006": "WrongMint",
+  "6007": "LoosensMandate",
+  "6008": "RaisesFee",
+  "6009": "StakeTooLow",
+  "6010": "ManagerStakeRule",
+  "6011": "WindingDown",
+  "6012": "InsufficientShares",
+  "6013": "DustDeposit",
+  "6014": "NotEnabled",
+  "6015": "Paused",
+  "6016": "NotUpgradeAuthority",
+  "6017": "NotPendingAuthority",
+  "6018": "TooFewShares",
+  "6019": "DepositsClosed",
+  "6020": "PayoutToVault"
  }
 }

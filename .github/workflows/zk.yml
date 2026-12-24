@@ -4,11 +4,21 @@ on:
   pull_request:
     paths:
       - 'zk/**'
+      - 'programs/ringside_zk_perps/src/vk.rs'
+      - 'tests/fixtures/zk/**'
+      - 'tests/fixtures/zk-bls12381/**'
+      - 'client/src/zk/poseidon-*.ts'
+      - 'client/src/zk/domains.ts'
       - '.github/workflows/zk.yml'
   push:
     branches: [main]
     paths:
       - 'zk/**'
+      - 'programs/ringside_zk_perps/src/vk.rs'
+      - 'tests/fixtures/zk/**'
+      - 'tests/fixtures/zk-bls12381/**'
+      - 'client/src/zk/poseidon-*.ts'
+      - 'client/src/zk/domains.ts'
       - '.github/workflows/zk.yml'
 
 permissions:
@@ -28,8 +38,8 @@ jobs:
           cache: npm
           cache-dependency-path: zk/package-lock.json
       - run: npm ci
-      # The tests compile the circuits themselves (circom2 npm package, wasm) and check the committed
-      # fixtures and verifying keys. They do not need the dev zkeys, so there is no setup step here:
+      # The tests compile the circuits themselves (circom2 npm package, wasm), compare them with the committed build
+      # hashes, and check the committed fixtures and verifying keys (including scripts/check-vk.mjs). They do not need the dev zkeys, so there is no setup step here:
       # `npm run build:circuits` would run a local powers-of-tau and take far longer for nothing.
       - run: npm test
       # Differential and edge-value fuzzing of the three circuits against the spec (accepted witnesses must satisfy the bounded

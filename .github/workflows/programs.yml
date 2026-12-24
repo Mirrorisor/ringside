@@ -27,10 +27,16 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test -p ringside_perps -p ringside_launch
+      - run: cargo test -p ringside_perps -p ringside_launch -p ringside_vaults
       # The zk program refuses to compile without `devnet` while its verifying keys are the dev ones (CIR-1).
       - run: cargo test -p ringside_zk_perps --features devnet
       - run: cargo test
+        working-directory: tests
+      # The run above builds the launch program as for mainnet, which refuses opening windows. Again with them open.
+      - run: cargo test --test flow --features opening-tests
+        working-directory: tests
+      # Likewise the vault program refuses to create a vault there. The full vault tests run with creation allowed.
+      - run: cargo test --test vaults --features vault-tests
         working-directory: tests
       - run: cargo test
         working-directory: tests-graduation
@@ -90,6 +96,7 @@ jobs:
       # The zk program is excluded from the mainnet build: its verifying keys are dev keys (CIR-1), so
       # it only builds with the devnet feature. Its IDL is generated with that feature (the instruction
       # list does not depend on it).
+      # The vault program is devnet only too: it is built by the devnet step below, never for mainnet.
       # CR-02: programs are built as SBPFv3. Anchor 0.31.1 emits SBPFv0 by default and its IDL step rejects --arch,
       # so the programs build with --no-idl and --arch v3, and the IDLs are generated separately.
       - name: anchor build (mainnet, SBPFv3)
@@ -99,7 +106,8 @@ jobs:
           { sbf_build -p ringside_launch && sbf_build -p ringside_perps \
             && anchor idl build -p ringside_launch -o target/idl/ringside_launch.json \
             && anchor idl build -p ringside_perps -o target/idl/ringside_perps.json \
-            && anchor idl build -p ringside_zk_perps -o target/idl/ringside_zk_perps.json -- --features devnet; } 2>&1 | tee build-mainnet.log
+            && anchor idl build -p ringside_zk_perps -o target/idl/ringside_zk_perps.json -- --features devnet \
+            && anchor idl build -p ringside_vaults -o target/idl/ringside_vaults.json -- --features devnet; } 2>&1 | tee build-mainnet.log
       - name: anchor build (devnet feature, programs only, SBPFv3)
         run: |
           set -o pipefail

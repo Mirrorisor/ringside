@@ -1,11 +1,13 @@
 [
  {
+  "domain": "0",
   "inputs": [
    "0x1"
   ],
   "out": "0x49a66f6b01dbc6440d1a5f920e027b94429916f2c821a920cf6203ad3de56cea"
  },
  {
+  "domain": "0",
   "inputs": [
    "0x1",
    "0x2"
@@ -13,6 +15,7 @@
   "out": "0x28ce19420fc246a05553ad1e8c98f5c9d67166be2c18e9e4cb4b4e317dd2a78a"
  },
  {
+  "domain": "0",
   "inputs": [
    "0x1",
    "0x2",
@@ -21,6 +24,7 @@
   "out": "0x5ad8bcfa9754b5bc043cc74dea65ae15e3fdb0c2295970aaacfc116c802d9895"
  },
  {
+  "domain": "0",
   "inputs": [
    "0x1",
    "0x2",
@@ -30,6 +34,7 @@
   "out": "0x2a918b9c9f9bd7bb509331c81e297b5707f6fc7393dcee1b13901a0b22202e18"
  },
  {
+  "domain": "0",
   "inputs": [
    "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000",
    "0x0",
@@ -37,5 +42,237 @@
    "0x100000000000000000000000000000000000000000000000000"
   ],
   "out": "0x457e78d5293acafeca4f75d38c4b1ee2ad68e3c2acb48a410fb9fa3a0bd72433"
+ },
+ {
+  "domain": "0",
+  "inputs": [
+   "0x1",
+   "0x0",
+   "0x3",
+   "0x4"
+  ],
+  "out": "0x3cf3fd2abb37adefeaa929f5097a48752338db0a9c508a261c67f799d9c8555f"
+ },
+ {
+  "name": "ringside/zk/possecret/v1",
+  "domain": "0x72696e67736964652f7a6b2f706f737365637265742f7631",
+  "inputs": [
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x4aaf94e45d1e5f4bfc0b12db746d5aaccc20a940381f01da24288ac1153ce4f4"
+ },
+ {
+  "name": "ringside/zk/possecret/v1",
+  "domain": "0x72696e67736964652f7a6b2f706f737365637265742f7631",
+  "inputs": [
+   "0x0",
+   "0x1"
+  ],
+  "out": "0x4b3ee92894fcfb2d7c3b22b664f1e87f4db2fa2ea1fffabae1fa0b6e2176a429"
+ },
+ {
+  "name": "ringside/zk/possecret/v1",
+  "domain": "0x72696e67736964652f7a6b2f706f737365637265742f7631",
+  "inputs": [
+   "0x0",
+   "0x1",
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x1e70aea9e39a9113e59c2426966daabbda037529b4d9f62cf834b85690497b78"
+ },
+ {
+  "name": "ringside/zk/possecret/v1",
+  "domain": "0x72696e67736964652f7a6b2f706f737365637265742f7631",
+  "inputs": [
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000",
+   "0x0",
+   "0x1",
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x2880770f953d9c0fd18e96685fbea205830cdde84a657c684c4e868108eeebd"
+ },
+ {
+  "name": "ringside/zk/commit/v1",
+  "domain": "0x72696e67736964652f7a6b2f636f6d6d69742f7631",
+  "inputs": [
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0xd40f3194af0e299f7b0f20835b49f689b4de13b45e74b1a4852395db69c2935"
+ },
+ {
+  "name": "ringside/zk/commit/v1",
+  "domain": "0x72696e67736964652f7a6b2f636f6d6d69742f7631",
+  "inputs": [
+   "0x0",
+   "0x1"
+  ],
+  "out": "0x6344e3b454165f3d7c401aecb06c95a41587c9aecf04d73fc082c155169fd18b"
+ },
+ {
+  "name": "ringside/zk/commit/v1",
+  "domain": "0x72696e67736964652f7a6b2f636f6d6d69742f7631",
+  "inputs": [
+   "0x0",
+   "0x1",
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x271c1687b5db7e54dff29fd2d3fb15bdd70ff8f5c1ca029acc8f2524747a8bb5"
+ },
+ {
+  "name": "ringside/zk/commit/v1",
+  "domain": "0x72696e67736964652f7a6b2f636f6d6d69742f7631",
+  "inputs": [
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000",
+   "0x0",
+   "0x1",
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x6ccfa9c0dda711ed24f27d94e55d45067a2ca880e4ae5a40dbb3a8a5156e0e5e"
+ },
+ {
+  "name": "ringside/zk/nullifier/v1",
+  "domain": "0x72696e67736964652f7a6b2f6e756c6c69666965722f7631",
+  "inputs": [
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x4004fb0960a534f1946aa733fb4c1d5aaa6a8493e94adcc2fbf009492805a382"
+ },
+ {
+  "name": "ringside/zk/nullifier/v1",
+  "domain": "0x72696e67736964652f7a6b2f6e756c6c69666965722f7631",
+  "inputs": [
+   "0x0",
+   "0x1"
+  ],
+  "out": "0x3004855bbb9a309feda75614627025d8b1a3d6031f5d69a146d9a310dc3640f4"
+ },
+ {
+  "name": "ringside/zk/nullifier/v1",
+  "domain": "0x72696e67736964652f7a6b2f6e756c6c69666965722f7631",
+  "inputs": [
+   "0x0",
+   "0x1",
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x1e999a268dff72c7228a4ec178456afd404f64cb1479abc09f6bdbf258d14ca6"
+ },
+ {
+  "name": "ringside/zk/nullifier/v1",
+  "domain": "0x72696e67736964652f7a6b2f6e756c6c69666965722f7631",
+  "inputs": [
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000",
+   "0x0",
+   "0x1",
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x218ea5be906862ac31403a2528932b783b3caebe7c7391766edbb1c972ebdc20"
+ },
+ {
+  "name": "ringside/zk/approvedleaf/v1",
+  "domain": "0x72696e67736964652f7a6b2f617070726f7665646c6561662f7631",
+  "inputs": [
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x23bc0915805bc55a0fdd7d24cff8d3207f6ed21ed2b6f870b388bf40feaafebc"
+ },
+ {
+  "name": "ringside/zk/approvedleaf/v1",
+  "domain": "0x72696e67736964652f7a6b2f617070726f7665646c6561662f7631",
+  "inputs": [
+   "0x0",
+   "0x1"
+  ],
+  "out": "0x537579344f3cda709415bde6dc53c496055a7a07557e1941889bce13487057fc"
+ },
+ {
+  "name": "ringside/zk/approvedleaf/v1",
+  "domain": "0x72696e67736964652f7a6b2f617070726f7665646c6561662f7631",
+  "inputs": [
+   "0x0",
+   "0x1",
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x3f259538c119a62887bcdc2f14076cfd08583097aab759e6065a3afc5c6771fa"
+ },
+ {
+  "name": "ringside/zk/approvedleaf/v1",
+  "domain": "0x72696e67736964652f7a6b2f617070726f7665646c6561662f7631",
+  "inputs": [
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000",
+   "0x0",
+   "0x1",
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x29fab26a65642d6cc32f3f8fdb7b00762dd28331a12e37331bf4e05895e47697"
+ },
+ {
+  "name": "ringside/zk/approvednode/v1",
+  "domain": "0x72696e67736964652f7a6b2f617070726f7665646e6f64652f7631",
+  "inputs": [
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x1b7a4a1bb56f9133196d4c0246ca7b46d6c2c16f4e975e57aeba1dd4b070bab8"
+ },
+ {
+  "name": "ringside/zk/approvednode/v1",
+  "domain": "0x72696e67736964652f7a6b2f617070726f7665646e6f64652f7631",
+  "inputs": [
+   "0x0",
+   "0x1"
+  ],
+  "out": "0x3df9195852636f0cb213f8b1a242129a4add5fb086a41ee68ca78c9cc7c2bb65"
+ },
+ {
+  "name": "ringside/zk/approvednode/v1",
+  "domain": "0x72696e67736964652f7a6b2f617070726f7665646e6f64652f7631",
+  "inputs": [
+   "0x0",
+   "0x1",
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x233a4b0950ed042009f3b782b8e4e0b4be5cc61f12d2bd600549cd597fda59c9"
+ },
+ {
+  "name": "ringside/zk/approvednode/v1",
+  "domain": "0x72696e67736964652f7a6b2f617070726f7665646e6f64652f7631",
+  "inputs": [
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000",
+   "0x0",
+   "0x1",
+   "0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000"
+  ],
+  "out": "0x40e7d802e7919ec57e9d5aa384d6645512034e120b2859585ed596498e6e2615"
+ },
+ {
+  "name": "ringside/zk/possecret/v1",
+  "domain": "0x72696e67736964652f7a6b2f706f737365637265742f7631",
+  "inputs": [
+   "0x1",
+   "0x2",
+   "0x3"
+  ],
+  "out": "0x1d25f87e12c75a136f4cc86d61e4cce1f9b3450520e85b9d90ce918712c8de07"
+ },
+ {
+  "name": "ringside/zk/commit/v1",
+  "domain": "0x72696e67736964652f7a6b2f636f6d6d69742f7631",
+  "inputs": [
+   "0x1",
+   "0x0",
+   "0x3",
+   "0x4"
+  ],
+  "out": "0x153e01ac3c8ebf08660b9bd9572e94ba1141aaffdd0240a714ba60265960a48b"
+ },
+ {
+  "name": "ringside/zk/possecret/v1",
+  "domain": "0x72696e67736964652f7a6b2f706f737365637265742f7631",
+  "inputs": [
+   "0x1",
+   "0x0",
+   "0x3",
+   "0x4"
+  ],
+  "out": "0x2c064e7be9469c138fc63a5679fc6077469e05ee83684c1495fe790a1ee4fef8"
  }
 ]

@@ -6,14 +6,17 @@
 //
 // Needs (same as `npm run test:zk-int`): solana-test-validator 4.3.0+ on PATH, the devnet-feature SBPFv3 build of
 // ringside_zk_perps in target/deploy (anchor build -p ringside_zk_perps --tools-version v1.57 -- --features devnet) whose
-// vk.rs matches the dev zkeys in zk/build (cd zk && npm run setup:dev). The market is Authority-priced (set_mark), so
-// the Pyth price read of a Pyth market is not in these numbers.
+// vk.rs matches the dev zkeys in zk/build (cd zk && npm run setup:dev), and the Pyth receiver stand-in
+// (cd local-e2e/mock-pyth-receiver && cargo-build-sbf --arch v3 --tools-version v1.57; another path with --mock-pyth). Most rows
+// are on an Authority-priced market (set_mark); the rows marked Pyth are on a Pyth-priced market with SOL/USD's feed id, whose
+// updates the stand-in writes (the pinned feed account, or a historical update in an account of the caller's).
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { AnchorProvider, Wallet } from "@coral-xyz/anchor";
-import { ComputeBudgetProgram, Connection, Keypair, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
+import { ComputeBudgetProgram, Connection, Keypair, PublicKey, SystemProgram, SYSVAR_CLOCK_PUBKEY, Transaction, TransactionInstruction } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID, createTransferInstruction, createCloseAccountInstruction } from "@solana/spl-token";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import {
@@ -23,12 +26,14 @@ import {
 } from "@solana/kit";
 import { BN } from "../dist/perps/anchor.js";
 import {
-  signInMessage, deriveKeys, positionSecrets, commitment, sealMemo, openWitness, refreshWitness, settleWitness,
+  signInMessage, deriveKeys, newOpening, openWitness, refreshWitness, settleWitness,
   prove, terminateProver, payout, rangeAround, zkProgram, marketPda, accountPda, vaultPda,
   requestOpenIx, fillOpenIx, refreshIx, setRefresherIx, refreshDelegatedIx, requestCloseIx, fillCloseIx, settleIx,
   markOutOfRangeIx, forfeitIx, closeAccountIx, crankFundingIx, setMarkIx, initMarketExtIx, lpWithdrawIx, marketExtPda, claimPda,
+  sessionAddress, deriveSessionKeys,
 } from "../dist/zk/index.js";
 import { usdToMarkQ64, chunkIxsBySize, planMarkSteps } from "../dist/zk/keeper.js";
+import { PYTH_RECEIVER, pythFeedAccount, pythQ64 } from "../dist/zk/pythmark.js";
 import { startLocalnet, fundedKeypair, setupUsdc, IDL, SO } from "./zk-localnet.mjs";
 
 // ---- options -------------------------------------------------------------------------------------------------------------------
@@ -48,6 +53,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const step = (m) => console.info(`[measure] ${m}`);
 
 const MARK_RING_LEN = 64; // programs/ringside_zk_perps/src/state.rs
+// The Pyth market: SOL/USD's feed id (so the program derives the same pinned address as on mainnet, at the same cost), its pinned
+// (push oracle, shard 0) account, and the receiver stand-in that writes updates locally.
+const PYTH_FEED_ID = Uint8Array.from(Buffer.from("ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d", "hex"));
+const PYTH_FEED = pythFeedAccount(PYTH_FEED_ID);
+const PYTH_UPDATE_LEN = 134; // a Full-verified PriceUpdateV2
+const PRICE_UPDATE_V2_DISC = [34, 241, 35, 99, 157, 126, 244, 205];
+const PYTH_OPEN_WINDOW_SLOTS = 40; // short, so the late path is reached in seconds
+const MOCK_PYTH_SO = opt("mock-pyth", new URL("../../local-e2e/mock-pyth-receiver/target/deploy/mock_pyth_receiver.so", import.meta.url).pathname);
 const LEGACY_MAX = 1232, V1_MAX = 4096, V1_MAX_ACCOUNTS = 64, CU_MAX = 1_400_000;
 const V1_LOADED_BYTES = 64 * 1024 * 1024; // v1 budgets zero loaded bytes when unset; the cap is set so loading never limits a measurement
 const BUDGET_ID = ComputeBudgetProgram.programId;
@@ -144,9 +157,16 @@ function record(action, how, n, r, note = "") {
 // ---- main ----------------------------------------------------------------------------------------------------------------------
 async function main() {
   step("starting validator");
-  const net = await startLocalnet();
+  // The Pyth receiver stand-in at the receiver's id, and the pinned feed account preloaded empty and owned by it, so it can write updates.
+  const tmp = mkdtempSync(path.join(tmpdir(), "measure-pyth-"));
+  const feedFile = path.join(tmp, "pyth-feed.json");
+  writeFileSync(feedFile, JSON.stringify({
+    pubkey: PYTH_FEED.toBase58(),
+    account: { lamports: 10_000_000, data: [Buffer.alloc(PYTH_UPDATE_LEN).toString("base64"), "base64"], owner: PYTH_RECEIVER.toBase58(), executable: false, rentEpoch: 0, space: PYTH_UPDATE_LEN },
+  }));
+  const net = await startLocalnet({ extraArgs: ["--bpf-program", PYTH_RECEIVER.toBase58(), MOCK_PYTH_SO, "--account", PYTH_FEED.toBase58(), feedFile] });
   RPC_URL = net.url;
-  try { await run(net); } finally { await terminateProver(); await net.stop(); }
+  try { await run(net); } finally { await terminateProver(); await net.stop(); rmSync(tmp, { recursive: true, force: true }); }
 }
 
 async function run(net) {
@@ -232,11 +252,12 @@ async function run(net) {
     const { masterSecret, memoKey } = await deriveKeys(ed25519.sign(msg, t.secretKey.slice(0, 32)));
     const accountId = 1n;
     const account = accountPda(programId, market, t.publicKey, accountId);
-    const { posSecret, salt } = await positionSecrets(masterSecret, account);
-    pos.push({ t, prog: progFor(t), usdc: atas.get(t.publicKey.toBase58()), accountId, account, posSecret, salt, memoKey, side: pos.length % 2, N: 50_000_000n + BigInt(pos.length) * 1_000_003n, tierIndex: 0, widthBps: 1500 });
+    pos.push({ t, prog: progFor(t), usdc: atas.get(t.publicKey.toBase58()), accountId, account, keys: { masterSecret, memoKey }, side: pos.length % 2, N: 50_000_000n + BigInt(pos.length) * 1_000_003n, tierIndex: 0, widthBps: 1500 });
   }
   const acct = (p) => ({ marketId: MID, owner: p.t.publicKey, accountId: p.accountId });
-  const baseW = (p, m) => ({ posSecret: p.posSecret, salt: p.salt, side: p.side, N: p.N, account: p.account, owner: p.t.publicKey });
+  // A new memo, salt and commitment for each open; refresh and settle use the ones of the position's latest open.
+  const reopen = async (p) => Object.assign(p, await newOpening(p.keys, p.account, { side: p.side, N: p.N, tierIndex: p.tierIndex, widthBps: p.widthBps }));
+  const baseW = (p) => ({ posSecret: p.posSecret, salt: p.salt, side: p.side, N: p.N, account: p.account, owner: p.t.publicKey });
 
   // ---- open -------------------------------------------------------------------------------------------------------------------
   step(`request_open x${POSITIONS} (owner signs; proof each)`);
@@ -249,11 +270,10 @@ async function run(net) {
   for (const p of pos) {
     const range = rangeAround(mark0, p.widthBps);
     const C = big(m.tiers[p.tierIndex]) - big(m.openFee);
+    await reopen(p);
     const w = await openWitness({ ...baseW(p), C, seq: 0n, paramsVersion: BigInt(m.paramsVersion), bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, Fmax: fmax, maintBps: BigInt(m.maintBps), maxLev: BigInt(m.maxLev), maxNotional: big(m.maxNotional) });
-    const cm = await commitment(p.posSecret, p.side, p.N, p.salt);
-    const memo = sealMemo(p.memoKey, p.account, { side: p.side, N: p.N, tierIndex: p.tierIndex, widthBps: p.widthBps });
     const proof = await prove("open", w, files("open"));
-    const ixs = await requestOpenIx(p.prog, { ...acct(p), ownerUsdc: p.usdc, commitment: be32(cm), tierIndex: p.tierIndex, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, proof, memo });
+    const ixs = await requestOpenIx(p.prog, { ...acct(p), ownerUsdc: p.usdc, commitment: be32(p.commitment), tierIndex: p.tierIndex, bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, proof, memo: p.memo });
     record("request_open", "as sent today (owner, 400k budget)", 1, await sendLegacy(ixs, [p.t]));
     const a = await getAcct(p.account);
     lastRequestSlot = Math.max(lastRequestSlot, Number(a.requestSlot));
@@ -290,9 +310,9 @@ async function run(net) {
   await setMark(101);
   m = await getMarket();
   const mark1 = big(m.markQ64);
-  const refreshProof = async (p) => {
+  const refreshProof = async (p, mark = mark1) => {
     const a = await getAcct(p.account);
-    const range = rangeAround(mark1, p.widthBps);
+    const range = rangeAround(mark, p.widthBps);
     const iProof = big(m.fundingIndex);
     const slack = (big(m.maxRatePerHour) * big(a.refreshSlackSecs)) / 3600n;
     const Fmax = (big(m.maxRatePerHour) * big(a.rangeLifetimeSecs)) / 3600n + slack;
@@ -400,11 +420,10 @@ async function run(net) {
     const markNow = big(m.markQ64);
     const bandNow = rangeAround(markNow, m.bandBps), range = rangeAround(markNow, p.widthBps);
     const C = big(m.tiers[p.tierIndex]) - big(m.openFee);
+    await reopen(p);
     const w = await openWitness({ ...baseW(p), C, seq: 0n, paramsVersion: BigInt(m.paramsVersion), bandLo: bandNow.lo, bandHi: bandNow.hi, lo: range.lo, hi: range.hi, Fmax: fmax, maintBps: BigInt(m.maintBps), maxLev: BigInt(m.maxLev), maxNotional: big(m.maxNotional) });
-    const cm = await commitment(p.posSecret, p.side, p.N, p.salt);
-    const memo = sealMemo(p.memoKey, p.account, { side: p.side, N: p.N, tierIndex: p.tierIndex, widthBps: p.widthBps });
     const proof = await prove("open", w, files("open"));
-    const ixs = await requestOpenIx(p.prog, { ...acct(p), ownerUsdc: p.usdc, commitment: be32(cm), tierIndex: p.tierIndex, bandLo: bandNow.lo, bandHi: bandNow.hi, lo: range.lo, hi: range.hi, proof, memo });
+    const ixs = await requestOpenIx(p.prog, { ...acct(p), ownerUsdc: p.usdc, commitment: be32(p.commitment), tierIndex: p.tierIndex, bandLo: bandNow.lo, bandHi: bandNow.hi, lo: range.lo, hi: range.hi, proof, memo: p.memo });
     record("request_open", "with an insurance top-up (owner, 400k budget)", 1, await sendLegacy(ixs, [p.t]));
     const ext = await authProg.account.zkMarketExt.fetch(marketExtPda(programId, market));
     if (big(ext.insLent) === 0n) throw new Error("the top-up did not run");
@@ -424,11 +443,10 @@ async function run(net) {
     const markNow = big(m.markQ64);
     const bandNow = rangeAround(markNow, m.bandBps), range = rangeAround(markNow, p.widthBps);
     const C = big(m.tiers[p.tierIndex]) - big(m.openFee);
+    await reopen(p);
     const w = await openWitness({ ...baseW(p), C, seq: 0n, paramsVersion: BigInt(m.paramsVersion), bandLo: bandNow.lo, bandHi: bandNow.hi, lo: range.lo, hi: range.hi, Fmax: fmax, maintBps: BigInt(m.maintBps), maxLev: BigInt(m.maxLev), maxNotional: big(m.maxNotional) });
-    const cm = await commitment(p.posSecret, p.side, p.N, p.salt);
-    const memo = sealMemo(p.memoKey, p.account, { side: p.side, N: p.N, tierIndex: p.tierIndex, widthBps: p.widthBps });
     const proof = await prove("open", w, files("open"));
-    await sendLegacy(await requestOpenIx(p.prog, { ...acct(p), ownerUsdc: p.usdc, commitment: be32(cm), tierIndex: p.tierIndex, bandLo: bandNow.lo, bandHi: bandNow.hi, lo: range.lo, hi: range.hi, proof, memo }), [p.t]);
+    await sendLegacy(await requestOpenIx(p.prog, { ...acct(p), ownerUsdc: p.usdc, commitment: be32(p.commitment), tierIndex: p.tierIndex, bandLo: bandNow.lo, bandHi: bandNow.hi, lo: range.lo, hi: range.hi, proof, memo: p.memo }), [p.t]);
     // The first mark after the request is 2% up, outside the 1% band: the fill refunds.
     await setMark(Number(markNow * 102n / 100n) / 2 ** 64);
     // Empty and close the owner's token account, so the refund has to go to a new claim account.
@@ -440,6 +458,202 @@ async function run(net) {
     const a = await getAcct(p.account);
     if (!a.status.done) throw new Error(`expected a refund (Done), got ${JSON.stringify(a.status)}`);
     if (!(await conn.getAccountInfo(claimPda(programId, market, p.t.publicKey)))) throw new Error("the refund did not create the claim account");
+  }
+
+  // ---- trading sessions ---------------------------------------------------------------------------------------------------------
+  // One grant, one position: opened, refreshed, closed and settled by the session key, then the grant disabled and revoked. No
+  // client builds these instructions, so they are built here. The session key pays the rent of the position it opens.
+  {
+    step("session: create, open, refresh, close, settle, disable, revoke");
+    const owner = traders[2];
+    const ownerUsdc = atas.get(owner.publicKey.toBase58());
+    const sessionKey = await fundedKeypair(conn, 2);
+    const session = sessionAddress(programId, owner.publicKey, sessionKey.publicKey);
+    const floatAccount = PublicKey.findProgramAddressSync([Buffer.from("zksessfloat"), session.toBuffer()], programId)[0];
+    const budget = budgetIx(400_000);
+    const send = async (builder, signer, ixs = []) => sendLegacy([...ixs, await builder.instruction()], [signer]);
+    m = await getMarket();
+    const expiry = (await conn.getSlot("confirmed")) + 100_000;
+    record("create_session", "as sent today (owner)", 1, await send(progFor(owner).methods
+      .createSession(sessionKey.publicKey, [market], 0, 2, bn(big(m.tiers[0])), bn(expiry), bn(big(m.tiers[0])), false)
+      .accountsPartial({ owner: owner.publicKey, session, mint, floatAccount, ownerUsdc, tokenProgram: TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId }), owner));
+    const sProg = progFor(sessionKey);
+    const created = bn(big((await sProg.account.zkSession.fetch(session)).createdSlot));
+    const accountId = 77n;
+    const account = accountPda(programId, market, owner.publicKey, accountId);
+    const p = { t: owner, usdc: ownerUsdc, account, keys: deriveSessionKeys(pos[2].keys.masterSecret, { session, createdSlot: big(created) }), side: 0, N: 50_000_000n, tierIndex: 0, widthBps: 1500 };
+    const managed = { sessionKey: sessionKey.publicKey, session, market, account };
+
+    await setMark(Number(big(m.markQ64)) / 2 ** 64);
+    m = await getMarket();
+    const markNow = big(m.markQ64);
+    const band = rangeAround(markNow, m.bandBps), range = rangeAround(markNow, p.widthBps);
+    const C = big(m.tiers[p.tierIndex]) - big(m.openFee);
+    await reopen(p);
+    const w = await openWitness({ ...baseW(p), C, seq: 0n, paramsVersion: BigInt(m.paramsVersion), bandLo: band.lo, bandHi: band.hi, lo: range.lo, hi: range.hi, Fmax: fmax, maintBps: BigInt(m.maintBps), maxLev: BigInt(m.maxLev), maxNotional: big(m.maxNotional) });
+    const openProof = await prove("open", w, files("open"));
+    const arr3 = (pr) => ({ a: Array.from(pr.a), b: Array.from(pr.b), c: Array.from(pr.c) });
+    record("request_open_session", "as sent today (session key, 400k budget)", 1, await send(sProg.methods
+      .requestOpenSession(bn(accountId), Array.from(be32(p.commitment)), p.tierIndex, bn(band.lo), bn(band.hi), bn(range.lo), bn(range.hi), arr3(openProof), Array.from(p.memo), created)
+      .accountsPartial({ ...managed, ext: marketExtPda(programId, market), vault: vaultPda(programId, market), floatAccount, tokenProgram: TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId }), sessionKey, [budget]));
+    const fillAfterDelay = async (build) => {
+      await waitSlot(Number((await getAcct(account)).requestSlot) + Number(params.fillDelaySlots) + 1);
+      await setMark(Number(big((await getMarket()).markQ64)) / 2 ** 64);
+      await sendLegacy(await build(), [keeper]);
+    };
+    await fillAfterDelay(() => fillOpenIx(keeperProg, { marketId: MID, owner: owner.publicKey, accountId, filler: keeper.publicKey, usdcMint: mint, ownerUsdc }));
+    if (!(await getAcct(account)).status.open) throw new Error("the session's position did not open");
+
+    m = await getMarket();
+    const r = await refreshProof(p, big(m.markQ64));
+    record("refresh_session", "as sent today (session key, 400k budget)", 1, await send(sProg.methods
+      .refreshSession(bn(r.lo), bn(r.hi), bn(r.iProof), arr3(r.proof), created).accountsPartial(managed), sessionKey, [budget]));
+    record("request_close_session", "as sent today (session key)", 1, await send(sProg.methods
+      .requestCloseSession(created).accountsPartial(managed), sessionKey));
+    await fillAfterDelay(() => fillCloseIx(keeperProg, { marketId: MID, owner: owner.publicKey, accountId }));
+    const s = await settleArgs({ ...p, accountId });
+    record("settle_session", "as sent today (session key, 400k budget)", 1, await send(sProg.methods
+      .settleSession(bn(s.p), arr3(s.proof), created)
+      .accountsPartial({ ...managed, vault: vaultPda(programId, market), dest: ownerUsdc, tokenProgram: TOKEN_PROGRAM_ID }), sessionKey, [budget]));
+
+    record("disable_session", "as sent today (owner)", 1, await send(progFor(owner).methods
+      .disableSession().accountsPartial({ owner: owner.publicKey, session }), owner));
+    record("revoke_session", "as sent today (owner)", 1, await send(progFor(owner).methods
+      .revokeSession(created).accountsPartial({ signer: owner.publicKey, owner: owner.publicKey, session, floatAccount, ownerUsdc, tokenProgram: TOKEN_PROGRAM_ID }), owner));
+  }
+
+  // ---- a Pyth-priced market: request_open, fill_open in the window and after it (the late path), fill_close, out of range, forfeit -----
+  // The Pyth receiver is a local stand-in (local-e2e/mock-pyth-receiver) loaded at the receiver's id, which writes the bytes it is given into
+  // an account it owns: the market's pinned feed account (preloaded at the push oracle's address) or a fresh receiver-owned account, as a
+  // keeper posts a historical update. The program reads them exactly as it reads real PriceUpdateV2 accounts.
+  {
+    step("Pyth market: request_open, fill_open in the window and on the late path, fill_close, mark_out_of_range and forfeit");
+    const PID = 2;
+    const market2 = marketPda(programId, PID);
+    const pythPos = [];
+    for (let i = 0; i < 3; i++) pythPos.push({ t: await fundedKeypair(conn, 2) });
+    const usdc2 = await setupUsdc(conn, authority, [
+      [authority.publicKey, 500_000_000_000n], [keeper.publicKey, 0n], ...pythPos.map((p) => [p.t.publicKey, 2_000_000_000n]),
+    ]);
+    const params2 = { ...params, priceSource: { pyth: [[...PYTH_FEED_ID]] }, openWindowSlots: bn(PYTH_OPEN_WINDOW_SLOTS) };
+    await authProg.methods.initMarket(PID, params2).accountsPartial({
+      authority: authority.publicKey, admin: admin.publicKey, programData, market: market2, usdcMint: usdc2.mint, vault: vaultPda(programId, market2), tokenProgram: TOKEN_PROGRAM_ID, systemProgram: SystemProgram.programId,
+    }).signers([authority, admin]).rpc();
+    await authProg.methods.lpDeposit(bn(300_000_000_000)).accountsPartial({
+      depositor: authority.publicKey, market: market2, vault: vaultPda(programId, market2), depositorUsdc: usdc2.atas.get(authority.publicKey.toBase58()), tokenProgram: TOKEN_PROGRAM_ID,
+    }).signers([authority]).rpc();
+    await sendLegacy(await initMarketExtIx(authProg, { marketId: PID, authority: authority.publicKey }), [authority]);
+    const getMarket2 = () => authProg.account.zkMarket.fetch(market2);
+    const chainTime = async () => Number((await conn.getAccountInfo(SYSVAR_CLOCK_PUBKEY, "confirmed")).data.readBigInt64LE(32));
+    const waitTime = async (t) => { while ((await chainTime()) < t) await sleep(200); };
+    // A Full-verified PriceUpdateV2 for the feed: `price` with 8 decimals, confidence 0.001.
+    const update = ({ price, publish, prev, slot }) => {
+      const d = Buffer.alloc(PYTH_UPDATE_LEN);
+      Buffer.from(PRICE_UPDATE_V2_DISC).copy(d, 0);
+      d[40] = 1;
+      Buffer.from(PYTH_FEED_ID).copy(d, 41);
+      d.writeBigInt64LE(BigInt(price), 73);
+      d.writeBigUInt64LE(100_000n, 81);
+      d.writeInt32LE(-8, 89);
+      d.writeBigInt64LE(BigInt(publish), 93);
+      d.writeBigInt64LE(BigInt(prev), 101);
+      d.writeBigInt64LE(BigInt(price), 109);
+      d.writeBigUInt64LE(100_000n, 117);
+      d.writeBigUInt64LE(BigInt(slot), 125);
+      return d;
+    };
+    const writeIx = (pubkey, data) => new TransactionInstruction({ programId: PYTH_RECEIVER, keys: [{ pubkey, isSigner: false, isWritable: true }], data });
+    // The pinned feed account, as the push oracle keeps it: the latest update, published now.
+    let lastPublish = 0;
+    const postPinned = async (price) => {
+      const now = await chainTime();
+      const publish = Math.max(now, lastPublish + 1);
+      await sendLegacy([writeIx(PYTH_FEED, update({ price, publish, prev: publish - 1, slot: await conn.getSlot("confirmed") }))], [authority]);
+      lastPublish = publish;
+    };
+    // A historical update posted to an account of the caller's (any receiver-owned account): the fill or close target of a request.
+    const updateRent = await conn.getMinimumBalanceForRentExemption(PYTH_UPDATE_LEN);
+    const postTarget = async (price, tReq) => {
+      const kp = Keypair.generate();
+      await waitTime(tReq + 1);
+      await sendLegacy([
+        SystemProgram.createAccount({ fromPubkey: authority.publicKey, newAccountPubkey: kp.publicKey, lamports: updateRent, space: PYTH_UPDATE_LEN, programId: PYTH_RECEIVER }),
+        writeIx(kp.publicKey, update({ price, publish: tReq + 1, prev: tReq, slot: await conn.getSlot("confirmed") })),
+      ], [authority, kp]);
+      return kp.publicKey;
+    };
+    const acct2 = (p) => ({ marketId: PID, owner: p.t.publicKey, accountId: 1n });
+    const requestTime = (a) => Math.max(Number(big(a.closeMarkQ64) & ((1n << 127n) - 1n)), Number(a.closedTs));
+    const getA = (p) => getAcct(accountPda(programId, market2, p.t.publicKey, 1n));
+    const fill2 = (p, priceAccount) => fillOpenIx(keeperProg, { ...acct2(p), filler: keeper.publicKey, usdcMint: usdc2.mint, ownerUsdc: usdc2.atas.get(p.t.publicKey.toBase58()), remaining: [priceAccount] });
+
+    const PRICE = 10_000_000_000; // 100 USD, 8 decimals
+    await postPinned(PRICE);
+    let m2 = await getMarket2();
+    const mark = pythQ64(BigInt(PRICE), -8);
+    const band2 = rangeAround(mark, m2.bandBps);
+    const fmax2 = (big(m2.maxRatePerHour) * big(m2.rangeLifetimeSecs)) / 3600n;
+    for (const p of pythPos) {
+      const { masterSecret, memoKey } = await deriveKeys(ed25519.sign(msg, p.t.secretKey.slice(0, 32)));
+      Object.assign(p, { prog: progFor(p.t), usdc: usdc2.atas.get(p.t.publicKey.toBase58()), account: accountPda(programId, market2, p.t.publicKey, 1n), keys: { masterSecret, memoKey }, side: 0, N: 50_000_000n, tierIndex: 0, widthBps: 1500 });
+      await reopen(p);
+      const range = rangeAround(mark, p.widthBps);
+      const C = big(m2.tiers[p.tierIndex]) - big(m2.openFee);
+      const w = await openWitness({ ...baseW(p), C, seq: 0n, paramsVersion: BigInt(m2.paramsVersion), bandLo: band2.lo, bandHi: band2.hi, lo: range.lo, hi: range.hi, Fmax: fmax2, maintBps: BigInt(m2.maintBps), maxLev: BigInt(m2.maxLev), maxNotional: big(m2.maxNotional) });
+      const proof = await prove("open", w, files("open"));
+      if ((await chainTime()) - lastPublish > 60) await postPinned(PRICE); // keep the pinned price fresh (120 s rule) between proofs
+      const ixs = await requestOpenIx(p.prog, { ...acct2(p), ownerUsdc: p.usdc, commitment: be32(p.commitment), tierIndex: p.tierIndex, bandLo: band2.lo, bandHi: band2.hi, lo: range.lo, hi: range.hi, proof, memo: p.memo, remaining: [PYTH_FEED] });
+      record("request_open", "Pyth market (owner, 400k budget)", 1, await sendLegacy(ixs, [p.t]));
+    }
+    const [inWindow, late, outOfRange] = pythPos;
+
+    // In the window, from the pinned account: the push oracle's next update after the request is its fill price.
+    {
+      const a = await getA(inWindow);
+      await waitSlot(Number(a.requestSlot) + Number(params2.fillDelaySlots.toString()));
+      const tReq = requestTime(a);
+      await waitTime(tReq + 1);
+      await sendLegacy([writeIx(PYTH_FEED, update({ price: PRICE + 20_000_000, publish: tReq + 1, prev: tReq, slot: await conn.getSlot("confirmed") }))], [authority]);
+      lastPublish = Math.max(lastPublish, tReq + 1);
+      record("fill_open", "Pyth, in the window, pinned account (keeper, no budget ix)", 1, await sendLegacy(await fill2(inWindow, PYTH_FEED), [keeper]));
+      if (!(await getA(inWindow)).status.open) throw new Error("the Pyth fill in the window did not open the position");
+      // The third position opens the same way; it is the one moved out of range below.
+      const b = await getA(outOfRange);
+      await waitSlot(Number(b.requestSlot) + Number(params2.fillDelaySlots.toString()));
+      const target = await postTarget(PRICE + 10_000_000, requestTime(b));
+      await sendLegacy(await fill2(outOfRange, target), [keeper]);
+      if (!(await getA(outOfRange)).status.open) throw new Error("the Pyth fill of the third position did not open it");
+    }
+
+    // After the window (the late path): the target update is posted from history to a new receiver account; the fill opens the position
+    // at it and requests its close at once.
+    {
+      const a = await getA(late);
+      const windowEnd = Number(a.requestSlot) + Number(params2.fillDelaySlots.toString()) + PYTH_OPEN_WINDOW_SLOTS;
+      await waitSlot(windowEnd + 1);
+      const target = await postTarget(PRICE + 20_000_000, requestTime(a));
+      record("fill_open", "Pyth, late path, historical update (keeper, no budget ix)", 1, await sendLegacy(await fill2(late, target), [keeper]));
+      const b = await getA(late);
+      if (!b.status.pendingClose) throw new Error(`the late Pyth fill did not request the close (${JSON.stringify(b.status)})`);
+      // The close the late path requested fills at the first update published after its request time.
+      await waitSlot(Number(b.requestSlot) + Number(params2.fillDelaySlots.toString()));
+      const closeTarget = await postTarget(PRICE + 10_000_000, requestTime(b));
+      record("fill_close", "Pyth, after the late path, historical update (keeper, no budget ix)", 1, await sendLegacy(await fillCloseIx(keeperProg, { ...acct2(late), remaining: [closeTarget] }), [keeper]));
+      if (!(await getA(late)).status.closed) throw new Error("the Pyth close did not fill");
+    }
+
+    // Out of range on the pinned price, then a forfeit once the grace period has passed (both read the pinned account).
+    {
+      const OUT = 15_000_000_000; // 150 USD, outside every range
+      await postPinned(OUT);
+      record("mark_out_of_range", "Pyth, pinned account (keeper, no budget ix)", 1, await sendLegacy(await markOutOfRangeIx(keeperProg, { ...acct2(outOfRange), remaining: [PYTH_FEED] }), [keeper]));
+      const a = await getA(outOfRange);
+      if (Number(a.outOfRangeSince) === 0) throw new Error("mark_out_of_range did not start the grace clock");
+      await waitSlot(Number(a.outOfRangeSince) + Number(params2.graceSlots.toString()) + 1);
+      await postPinned(OUT); // forfeits take a price published at most 30 s ago
+      record("forfeit", "Pyth, pinned account (keeper, no budget ix)", 1, await sendLegacy(await forfeitIx(keeperProg, { ...acct2(outOfRange), keeperUsdc: usdc2.atas.get(keeper.publicKey.toBase58()), remaining: [PYTH_FEED] }), [keeper]));
+      if (!(await getA(outOfRange)).status.forfeited) throw new Error("the Pyth forfeit did not forfeit the position");
+    }
   }
 
   // ---- how many fit in one transaction ---------------------------------------------------------------------------------------------------
@@ -482,7 +696,7 @@ async function run(net) {
     where: "local solana-test-validator (not devnet)",
     validator: version, features,
     program: { so: path.relative(path.resolve(path.dirname(SO), "../.."), SO), sha256: createHash("sha256").update(so).digest("hex"), bytes: so.length, elfFlags: `0x${elfFlags.toString(16)}` },
-    market: "Authority-priced (set_mark); Pyth markets add the price-account read to fill_open, fill_close, mark_out_of_range and forfeit",
+    market: "Authority-priced (set_mark), and the rows marked Pyth on a Pyth-priced market (updates written by a local receiver stand-in)",
     rent, rows, capacity,
   };
   if (OUT) { mkdirSync(path.dirname(OUT), { recursive: true }); writeFileSync(OUT, JSON.stringify(out, null, 2) + "\n"); step(`wrote ${OUT}`); }

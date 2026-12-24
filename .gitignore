@@ -13,6 +13,8 @@ tests-graduation/target/
 client/node_modules/
 client/dist/
 client/dist-app/
+client/dist-bench/
+client/dist-spike/
 
 # Secrets and keys: never commit
 .env

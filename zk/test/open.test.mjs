@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { load } from './helpers/tester.mjs';
+import { commitmentUnder, oldSalt, WRONG_DOMAINS } from './helpers/domains.mjs';
 import { commitment, openOk } from '../spec/math.mjs';
 
 const Q = 1n << 64n;
@@ -116,4 +117,18 @@ test('property: 200 random cases agree with spec.openOk', async () => {
     await (ok ? passes : fails)(c, p);
   }
   assert.ok(acc >= 20 && rej >= 20, `balanced: ${acc}/${rej}`);
+});
+
+test('a commitment made under another domain fails', async () => {
+  const c = await load('../../circuits/open.circom');
+  const p = mk();
+  await passes(c, { ...p, commitment: commitmentUnder('ringside/zk/commit/v1', p) });
+  for (const name of WRONG_DOMAINS) {
+    await fails(c, { ...p, commitment: commitmentUnder(name, p) });
+  }
+});
+test('a wrong salt fails', async () => {
+  const c = await load('../../circuits/open.circom');
+  const p = mk();
+  for (const salt of [p.salt + 1n, p.salt - 1n, oldSalt(p.ownerSecret)]) await fails(c, { ...p, salt });
 });

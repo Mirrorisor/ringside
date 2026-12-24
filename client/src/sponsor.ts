@@ -63,6 +63,7 @@ import {
   refuse,
   rpcRetry,
   type Accepted,
+  type V1Config,
   type Ix,
   type Refusal,
   type SimulationRpc,
@@ -116,6 +117,8 @@ export interface SponsorPolicy {
   maxMicroLamportsPerCu: bigint;
   /** Max priority fee in lamports (price x limit). */
   maxPriorityFeeLamports: bigint;
+  /** Sponsor v1 transactions (SIMD-0385) too. Off until the cluster is known to take them. */
+  acceptV1: boolean;
   /** Max network fee (base + priority) the RPC quotes. */
   maxFeeLamports: bigint;
   /** Allowed balance drop beyond the fee. The fee payer may not appear in instructions, so 0 is expected. */
@@ -152,6 +155,7 @@ export const DEFAULT_POLICY: SponsorPolicy = {
   maxComputeUnits: 600_000,
   maxMicroLamportsPerCu: 200_000n,
   maxPriorityFeeLamports: 50_000n,
+  acceptV1: false,
   maxFeeLamports: 70_000n,
   maxRentLamports: 0n,
   maxSignatures: 4,
@@ -196,8 +200,8 @@ type Verdict = { status: number; code: string; message: string; details?: Record
 const u32 = (d: Uint8Array, o: number) => Buffer.from(d.buffer, d.byteOffset, d.byteLength).readUInt32LE(o);
 const u64 = (d: Uint8Array, o: number) => Buffer.from(d.buffer, d.byteOffset, d.byteLength).readBigUInt64LE(o);
 
-/** Where the fee payer appears in an instruction, and a precise reason. */
-function feePayerVerdict(ix: Ix, payer: Address): Verdict {
+/** Where the fee payer appears in an instruction, and a precise reason. Also used by the x402 facilitator. */
+export function feePayerVerdict(ix: Ix, payer: Address): Verdict {
   const at = ix.accounts.flatMap((a, j) => (a.address === payer ? [j] : []));
   if (ix.programAddress === payer) return { status: 403, code: "fee_payer_as_program", message: "the fee payer cannot be invoked as a program" };
   if (at.length === 0) return null;
@@ -212,11 +216,19 @@ function feePayerVerdict(ix: Ix, payer: Address): Verdict {
 
 type Budget = { unitLimit: number; microLamports: bigint; priorityLamports: bigint };
 
-/** Parses ComputeBudget instructions and applies the caps. */
-function computeBudgetVerdict(instructions: Ix[], P: SponsorPolicy): { ok: true; budget: Budget } | (NonNullable<Verdict> & { instruction?: number }) {
+/**
+ * Parses ComputeBudget instructions (legacy, v0) or takes a v1 message's limits, and applies the caps. A v1 flat fee is held to the lamport cap
+ * as it is, and to the per-unit cap as the price it works out to over its compute limit.
+ */
+function computeBudgetVerdict(instructions: Ix[], P: SponsorPolicy, v1?: V1Config): { ok: true; budget: Budget } | (NonNullable<Verdict> & { instruction?: number }) {
   let limit: number | undefined;
   let price: bigint | undefined;
   const seen = new Set<number>();
+  if (v1) {
+    limit = v1.computeUnitLimit;
+    price = (v1.priorityFeeLamports * 1_000_000n + BigInt(limit) - 1n) / BigInt(limit);
+  }
+  // A decoded v1 transaction has no compute budget instructions, so this loop finds nothing in one.
   for (const [i, ix] of instructions.entries()) {
     if (ix.programAddress !== SPONSOR_PROGRAMS.computeBudget) continue;
     const tag = ix.data[0];
@@ -236,7 +248,7 @@ function computeBudgetVerdict(instructions: Ix[], P: SponsorPolicy): { ok: true;
   if (microLamports > P.maxMicroLamportsPerCu) {
     return { status: 403, code: "priority_fee_too_high", message: `Priority fee ${microLamports} micro-lamports/CU is over the ${P.maxMicroLamportsPerCu} cap.`, details: { microLamports, cap: P.maxMicroLamportsPerCu } };
   }
-  const priorityLamports = (microLamports * BigInt(unitLimit) + 999_999n) / 1_000_000n;
+  const priorityLamports = v1 ? v1.priorityFeeLamports : (microLamports * BigInt(unitLimit) + 999_999n) / 1_000_000n;
   if (priorityLamports > P.maxPriorityFeeLamports) {
     return { status: 403, code: "priority_fee_too_high", message: `Priority fee ${priorityLamports} lamports is over the ${P.maxPriorityFeeLamports} cap.`, details: { priorityLamports, cap: P.maxPriorityFeeLamports } };
   }
@@ -314,7 +326,9 @@ export class Sponsor {
     } catch (e) {
       return refuse(400, "malformed", "Could not decode the transaction.", { internal: String((e as Error)?.message ?? e) });
     }
-    if (compiled.version !== "legacy" && compiled.version !== 0) return refuse(400, "unsupported_version", "Only legacy and v0 transactions are sponsored.");
+    if (compiled.version !== "legacy" && compiled.version !== 0 && !(compiled.version === 1 && P.acceptV1)) {
+      return refuse(400, "unsupported_version", "Only legacy and v0 transactions are sponsored.");
+    }
     const keys = compiled.staticAccounts;
     if (keys[0] !== payer) return refuse(400, "fee_payer", "The sponsor must be the fee payer.");
     const slots = Object.keys(tx.signatures) as Address[];
@@ -324,10 +338,19 @@ export class Sponsor {
     if (users.some((u) => !tx.signatures[u])) return refuse(400, "missing_signature", "Sign with every required key before sending.");
 
     const ixs: Ix[] = [];
-    for (const [i, c] of compiled.instructions.entries()) {
-      const programAddress = keys[c.programAddressIndex];
-      if (!programAddress) return refuse(400, "malformed", "Could not decode the transaction.", { internal: `instruction ${i}: program index ${c.programAddressIndex} is not a static key` });
-      ixs.push({ programAddress, accounts: [], data: new Uint8Array(c.data ?? []) });
+    let v1: V1Config | undefined;
+    if (compiled.version === 1) {
+      // v1 has no lookup tables, so it decodes whole here.
+      const d = decodeWire(wireBase64, payer, { acceptV1: true, feePayerName: "sponsor" });
+      if (!d.ok) return d;
+      ixs.push(...d.instructions);
+      v1 = d.v1;
+    } else {
+      for (const [i, c] of compiled.instructions.entries()) {
+        const programAddress = keys[c.programAddressIndex];
+        if (!programAddress) return refuse(400, "malformed", "Could not decode the transaction.", { internal: `instruction ${i}: program index ${c.programAddressIndex} is not a static key` });
+        ixs.push({ programAddress, accounts: [], data: new Uint8Array(c.data ?? []) });
+      }
     }
     if (ixs.length === 0) return refuse(400, "empty", "No instructions.");
     for (const [i, ix] of ixs.entries()) {
@@ -343,7 +366,7 @@ export class Sponsor {
     if (!ixs.some((ix) => this.app.has(ix.programAddress))) {
       return refuse(403, "no_app_instruction", "Only Ringside, Jupiter and Pump trades are sponsored, not plain transfers.");
     }
-    const cb = computeBudgetVerdict(ixs, P);
+    const cb = computeBudgetVerdict(ixs, P, v1);
     if (!("ok" in cb)) return refuse(cb.status, cb.code, cb.message, { instruction: cb.instruction, details: cb.details });
 
     const tables = compiled.version === 0 ? (compiled.addressTableLookups ?? []).map((l) => l.lookupTableAddress) : [];
@@ -370,7 +393,7 @@ export class Sponsor {
         return refuse(400, "lookup_tables", "Could not resolve the address lookup tables.", { internal: String((e as Error)?.message ?? e) });
       }
     }
-    const d = decodeWire(wireBase64, payer, { lookups, feePayerName: "sponsor" });
+    const d = decodeWire(wireBase64, payer, { lookups, feePayerName: "sponsor", acceptV1: P.acceptV1 });
     if (!d.ok) return d;
     for (const [i, ix] of d.instructions.entries()) {
       const v = feePayerVerdict(ix, payer);
@@ -379,7 +402,7 @@ export class Sponsor {
         return refuse(403, "program_not_allowed", `Instruction ${i}: program ${ix.programAddress} is not sponsored`, { instruction: i, details: { program: ix.programAddress } });
       }
     }
-    const cb = computeBudgetVerdict(d.instructions, P);
+    const cb = computeBudgetVerdict(d.instructions, P, d.v1);
     if (!("ok" in cb)) return refuse(cb.status, cb.code, cb.message, { instruction: cb.instruction, details: cb.details });
 
     const fr = P.feeRecovery;
@@ -720,7 +743,8 @@ Optional: SPONSOR_PORT, SPONSOR_CORS_ORIGIN (the app origin), TRUST_PROXY=1 [+ T
 SPONSOR_REDIS_URL (shared limits) or SPONSOR_STATE_FILE (single instance, default ./sponsor-state.json),
 SPONSOR_DAILY_LAMPORTS, SPONSOR_MAX_FAILURES, SPONSOR_FEE_WALLET + SPONSOR_FEE_LAMPORTS, SPONSOR_LOOKUP_TABLES=1,
 SPONSOR_MIN_ACCOUNT_AGE_SEC (default 3600: account-age gate on the token's firstSeen claim),
-SPONSOR_DISABLED=1, SPONSOR_ALLOW_ANON=1 (devnet only: no authentication).`;
+SPONSOR_DISABLED=1, SPONSOR_ALLOW_ANON=1 (devnet only: no authentication),
+SPONSOR_ACCEPT_V1=1 (also sponsor v1 transactions; only where the cluster is known to take them).`;
 
 async function main() {
   installLogRedaction();
@@ -788,6 +812,7 @@ async function main() {
     budget,
     policy: {
       ...(SPONSOR_DAILY_LAMPORTS ? { globalDailyLamports: BigInt(SPONSOR_DAILY_LAMPORTS) } : {}),
+      ...(truthy(env.SPONSOR_ACCEPT_V1) ? { acceptV1: true } : {}),
       ...(env.SPONSOR_MAX_FAILURES ? { maxFailuresPerHour: Number(env.SPONSOR_MAX_FAILURES) } : {}),
       ...(SPONSOR_FEE_WALLET ? { feeRecovery: { wallet: address(SPONSOR_FEE_WALLET), minLamports: BigInt(SPONSOR_FEE_LAMPORTS ?? "10000") } } : {}),
     },
@@ -795,7 +820,7 @@ async function main() {
   });
   const P = sponsor.policy;
   console.log(
-    `[sponsor] auth ${authenticate ? "session tokens" : "NONE (anonymous)"}; limits in ${where}; global ${P.globalDailyLamports} lamports/day; caps ${P.maxComputeUnits} CU, ${P.maxMicroLamportsPerCu} uL/CU, ${P.maxFeeLamports} lamports fee; block after ${P.maxFailuresPerHour} failures/h; fee recovery ${P.feeRecovery ? `${P.feeRecovery.minLamports} to ${P.feeRecovery.wallet}` : "off"}; lookup tables ${truthy(SPONSOR_LOOKUP_TABLES) ? "on" : "off"}; proxy hops ${hops}; ${sponsor.disabled ? "DISABLED" : "enabled"}`,
+    `[sponsor] auth ${authenticate ? "session tokens" : "NONE (anonymous)"}; limits in ${where}; global ${P.globalDailyLamports} lamports/day; caps ${P.maxComputeUnits} CU, ${P.maxMicroLamportsPerCu} uL/CU, ${P.maxFeeLamports} lamports fee; block after ${P.maxFailuresPerHour} failures/h; fee recovery ${P.feeRecovery ? `${P.feeRecovery.minLamports} to ${P.feeRecovery.wallet}` : "off"}; lookup tables ${truthy(SPONSOR_LOOKUP_TABLES) ? "on" : "off"}; v1 ${P.acceptV1 ? "on" : "off"}; proxy hops ${hops}; ${sponsor.disabled ? "DISABLED" : "enabled"}`,
   );
   const port = Number(SPONSOR_PORT ?? 8788);
   createSponsorServer(sponsor, { authenticate, minAccountAgeSec: env.SPONSOR_MIN_ACCOUNT_AGE_SEC ? Number(env.SPONSOR_MIN_ACCOUNT_AGE_SEC) : undefined, allowAnonymous: anon && !authenticate, allowOrigin: env.SPONSOR_CORS_ORIGIN, trustProxy: hops })

@@ -54,9 +54,15 @@ export function closeInstructions(wallet: PublicKey, encodedVaa: PublicKey, pric
   return [...(live[0] ? [ix(WORMHOLE_ID, "close_encoded_vaa", encodedVaa)] : []), ...(live[1] ? [ix(PYTH_RECEIVER, "reclaim_rent", priceUpdate)] : [])];
 }
 
-/** Simulate, check, let the wallet sign, add the fresh accounts' signatures, send. `sending` is told right before the send. */
+/** Who is filling or closing. `still` throws once that wallet is no longer the connected one. */
+export interface FillWallet { chain: FillChain; wallet: PublicKey; sign(tx: Transaction): Promise<Transaction>; still?: () => void }
+
+/**
+ * Simulate, check, let the wallet sign, add the fresh accounts' signatures, send. `still` is asked right before the wallet and again before the
+ * send; `sending` is told right before the send.
+ */
 export async function submitChecked(
-  o: { chain: FillChain; wallet: PublicKey; sign(tx: Transaction): Promise<Transaction> },
+  o: FillWallet,
   tx: Transaction, signers: Signer[], check: (tx: Transaction) => void, sending: () => void = () => {},
 ): Promise<void> {
   const bh = await o.chain.latestBlockhash();
@@ -65,16 +71,18 @@ export async function submitChecked(
   const sim = await o.chain.simulate(tx);
   if (sim.err) throw new PythFillStopped(COPY.pythCheckFailed);
   check(tx);
+  o.still?.();
   const signed = await o.sign(tx);
   if (signers.length) signed.partialSign(...signers);
   const bytes = signed.serialize();
+  o.still?.();
   sending();
   await o.chain.send(bytes, bh);
 }
 
 /** Closes whichever of the two accounts exists, in one transaction. Throws if it could not be sent. */
 export async function closeLive(
-  o: { chain: FillChain; wallet: PublicKey; sign(tx: Transaction): Promise<Transaction> }, encodedVaa: PublicKey, priceUpdate: PublicKey,
+  o: FillWallet, encodedVaa: PublicKey, priceUpdate: PublicKey,
 ): Promise<void> {
   const closes = closeInstructions(o.wallet, encodedVaa, priceUpdate, await o.chain.exists([encodedVaa, priceUpdate]));
   if (!closes.length) return;
@@ -94,7 +102,7 @@ export async function liveLeftovers(o: { store: LeftoverStore; wallet: PublicKey
 }
 
 /** Closes this wallet's leftovers, one prompt each. Returns how many are still there. */
-export async function recoverLeftovers(o: { store: LeftoverStore; wallet: PublicKey; chain: FillChain; sign(tx: Transaction): Promise<Transaction>; now?: () => number }): Promise<number> {
+export async function recoverLeftovers(o: FillWallet & { store: LeftoverStore; now?: () => number }): Promise<number> {
   for (const e of await liveLeftovers(o)) {
     const encodedVaa = new PublicKey(e.encodedVaa), priceUpdate = new PublicKey(e.priceUpdate);
     await closeLive(o, encodedVaa, priceUpdate);

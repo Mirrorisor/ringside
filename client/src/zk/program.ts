@@ -36,10 +36,61 @@ const proofArg = (p: ProofBytes) => ({ a: arr(p.a), b: arr(p.b), c: arr(p.c) });
 /** anchor serialises u64/u128 from BN. */
 const q = (n: bigint | number) => new BN(n.toString());
 
-const budget = () => ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 });
+/**
+ * Compute limits per proof transaction: the largest whole-transaction use in any committed file of docs/measurements (local validator,
+ * Authority and Pyth markets) plus 15%, rounded up to 1,000. All files count: the search for the vault address costs 1,500 units a miss and
+ * differs by program id and market, so one run is not the maximum. CI holds a fresh measurement to these (scripts/check-compute-budgets.mjs). A settle also gets room for the
+ * payout token account the page creates in front of it (13,500 to 24,000 units on a local validator).
+ */
+export const ATA_CREATE_CU = 40_000;
+export const ZK_CU_LIMITS = {
+  requestOpen: 227_000,
+  refresh: 187_000,
+  refreshDelegated: 189_000,
+  settle: 210_000 + ATA_CREATE_CU,
+  settleAndClose: 214_000 + ATA_CREATE_CU,
+} as const;
+export type ZkCuKind = keyof typeof ZK_CU_LIMITS;
+/**
+ * The same rule for the fill instructions, which only the /private page's own Pyth fill adds to a limit (page/pythfill.ts): the keeper and
+ * the Authority self-fill send theirs on the default budget.
+ */
+export const ZK_FILL_CU_LIMITS = { fillOpen: 49_000, fillClose: 18_000 } as const;
+/** The limit for a market whose price source was not measured (a launch market reads the perps market), or was not said. */
+export const FULL_CU_LIMIT = 400_000;
+/** The largest priority fee a builder accepts, in micro-lamports per compute unit. */
+export const MAX_PRIORITY_MICROLAMPORTS = 10_000_000;
+
+export interface BudgetOptions {
+  /** The market's price source as decoded ("authority", "pyth", ...). The measured limit is used only for the two that were measured. */
+  priceKind?: string;
+  /** Optional priority fee. Off by default. */
+  priorityMicroLamports?: number;
+}
+
+/** The compute budget instructions of one proof transaction: its limit and, only when asked for, a priority fee. */
+export function computeBudgetIxs(kind: ZkCuKind, o: BudgetOptions = {}): TransactionInstruction[] {
+  const price = o.priorityMicroLamports ?? 0;
+  if (!Number.isSafeInteger(price) || price < 0 || price > MAX_PRIORITY_MICROLAMPORTS) {
+    throw new Error(`priority fee must be a whole number of micro-lamports from 0 to ${MAX_PRIORITY_MICROLAMPORTS}`);
+  }
+  const measured = o.priceKind === "authority" || o.priceKind === "pyth";
+  const out = [ComputeBudgetProgram.setComputeUnitLimit({ units: measured ? ZK_CU_LIMITS[kind] : FULL_CU_LIMIT })];
+  if (price > 0) out.push(ComputeBudgetProgram.setComputeUnitPrice({ microLamports: price }));
+  return out;
+}
+
+/** The page's VITE_ZK_PRIORITY_FEE (micro-lamports per compute unit). Empty, invalid or out of range gives 0: no priority fee. */
+export function parsePriorityFee(raw: string | undefined): number {
+  const t = (raw ?? "").trim();
+  if (!/^\d{1,9}$/.test(t)) return 0;
+  const n = Number(t);
+  return n <= MAX_PRIORITY_MICROLAMPORTS ? n : 0;
+}
 const rest = (keys?: PublicKey[]) => (keys ?? []).map((pubkey) => ({ pubkey, isSigner: false, isWritable: false }));
 
-interface Base { marketId: number; remaining?: PublicKey[] }
+/** `priceKind` and `priorityMicroLamports` matter only to the proof transactions (see computeBudgetIxs). */
+interface Base extends BudgetOptions { marketId: number; remaining?: PublicKey[] }
 interface Acct extends Base { owner: PublicKey; accountId: bigint | number }
 
 function ctx(program: ZkProgram, p: Base & { owner?: PublicKey; accountId?: bigint | number }) {
@@ -59,7 +110,7 @@ export async function requestOpenIx(program: ZkProgram, p: Acct & {
     .accountsPartial({ owner: p.owner, market: c.market, account: c.account, ext: c.ext, vault: c.vault, ownerUsdc: p.ownerUsdc, tokenProgram: TOKEN_PROGRAM_ID })
     .remainingAccounts(rest(p.remaining))
     .instruction();
-  return [budget(), ix];
+  return [...computeBudgetIxs("requestOpen", p), ix];
 }
 
 /**
@@ -87,6 +138,21 @@ export async function resolveStuckOpenIx(program: ZkProgram, p: Acct & { authori
     .instruction()];
 }
 
+/**
+ * Refunds a position opened under an earlier proof version: its collateral goes to the owner's token account, or to their claim account.
+ * `caller` signs and pays the rent of a new claim account; the owner may call at any time, anyone else only after the owner's windows
+ * (at once for a pending open). Takes no price account.
+ */
+export async function refundOutdatedIx(program: ZkProgram, p: Acct & { caller: PublicKey; usdcMint: PublicKey; ownerUsdc: PublicKey }): Promise<TransactionInstruction[]> {
+  const c = ctx(program, p);
+  return [await program.methods.refundOutdated()
+    .accountsPartial({
+      caller: p.caller, market: c.market, account: c.account, vault: c.vault, usdcMint: p.usdcMint,
+      ownerUsdc: p.ownerUsdc, claim: claimPda(program.programId, c.market, p.owner), tokenProgram: TOKEN_PROGRAM_ID,
+    })
+    .instruction()];
+}
+
 /** Owner only: withdraws the whole claim balance (refunds their own token account could not take) to `dest`, a token account of the market's mint they own. */
 export async function withdrawClaimIx(program: ZkProgram, p: Base & { owner: PublicKey; dest: PublicKey }): Promise<TransactionInstruction[]> {
   const c = ctx(program, p);
@@ -100,7 +166,7 @@ export async function refreshIx(program: ZkProgram, p: Acct & { lo: bigint; hi: 
   const ix = await program.methods.refresh(q(p.lo), q(p.hi), q(p.iProof), proofArg(p.proof))
     .accountsPartial({ owner: p.owner, market: c.market, account: c.account })
     .remainingAccounts(rest(p.remaining)).instruction();
-  return [budget(), ix];
+  return [...computeBudgetIxs("refresh", p), ix];
 }
 
 /** Owner only: lets `refresher` move this position's range (and nothing else). */
@@ -125,7 +191,7 @@ export async function refreshDelegatedIx(program: ZkProgram, p: Acct & { refresh
   const ix = await program.methods.refreshDelegated(q(p.lo), q(p.hi), q(p.iProof), proofArg(p.proof))
     .accountsPartial({ refresher: p.refresher, market: c.market, account: c.account, refresherEntry: refresherPda(program.programId, c.account!) })
     .remainingAccounts(rest(p.remaining)).instruction();
-  return [budget(), ix];
+  return [...computeBudgetIxs("refreshDelegated", p), ix];
 }
 
 export async function requestCloseIx(program: ZkProgram, p: Acct): Promise<TransactionInstruction[]> {
@@ -142,12 +208,20 @@ export async function fillCloseIx(program: ZkProgram, p: Acct): Promise<Transact
     .remainingAccounts(rest(p.remaining)).instruction()];
 }
 
-export async function settleIx(program: ZkProgram, p: Acct & { dest: PublicKey; p: bigint; proof: ProofBytes }): Promise<TransactionInstruction[]> {
+type SettleArgs = Acct & { dest: PublicKey; p: bigint; proof: ProofBytes };
+async function settleOnly(program: ZkProgram, p: SettleArgs): Promise<TransactionInstruction> {
   const c = ctx(program, p);
-  const ix = await program.methods.settle(q(p.p), proofArg(p.proof))
+  return program.methods.settle(q(p.p), proofArg(p.proof))
     .accountsPartial({ owner: p.owner, market: c.market, account: c.account, vault: c.vault, dest: p.dest, tokenProgram: TOKEN_PROGRAM_ID })
     .remainingAccounts(rest(p.remaining)).instruction();
-  return [budget(), ix];
+}
+export async function settleIx(program: ZkProgram, p: SettleArgs): Promise<TransactionInstruction[]> {
+  return [...computeBudgetIxs("settle", p), await settleOnly(program, p)];
+}
+
+/** settle, then close_account, in one transaction: the rent comes back with no second signature. All or nothing. */
+export async function settleAndCloseIx(program: ZkProgram, p: SettleArgs): Promise<TransactionInstruction[]> {
+  return [...computeBudgetIxs("settleAndClose", p), await settleOnly(program, p), ...(await closeAccountIx(program, p))];
 }
 
 export async function markOutOfRangeIx(program: ZkProgram, p: Acct): Promise<TransactionInstruction[]> {

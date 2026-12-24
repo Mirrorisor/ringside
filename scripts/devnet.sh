@@ -1,13 +1,27 @@
 #!/usr/bin/env bash
 # Ringside: build, deploy to Solana devnet and run the smoke test.
 # Run from the repo root in Linux, macOS or WSL (Ubuntu) on Windows:
-#   bash scripts/devnet.sh
+#   bash scripts/devnet.sh [--strand-accounts] [--no-markets-yet]
+# If the ZK program is already deployed, `anchor deploy` below upgrades it, so the drain check (scripts/zk-gate.sh) must pass first.
+# It asks for a drain only when the verifying keys change, or it cannot tell. The local zk/build keys are needed for that, and for a first
+# deploy, which is checked too: the build must hold vk.rs's keys and those must be the local keys'.
+# --strand-accounts goes ahead although ZK accounts are not Done, after printing how many would be stranded.
+# --no-markets-yet: the ZK program is already deployed but has no market yet (e.g. a re-run before the first one is created).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/sbf-common.sh
+. scripts/zk-gate.sh
+STRAND= NOMARKETS=
+for a in "$@"; do
+  case "$a" in
+    --strand-accounts) STRAND=--strand-accounts ;;
+    --no-markets-yet) NOMARKETS=--no-markets-yet ;;
+    *) echo "usage: bash scripts/devnet.sh [--strand-accounts] [--no-markets-yet]" >&2; exit 2 ;;
+  esac
+done
 
 ANCHOR_VERSION=0.31.1
-NEED_SOL=7   # two program deploys (~3 SOL each) plus test transactions
+NEED_SOL=9   # the least to start with: program deploys at ~3 SOL or more each, plus test transactions
 RPC=${RPC_URL:-https://api.devnet.solana.com}
 
 say() { printf '\n\033[1m▸ %s\033[0m\n' "$*"; }
@@ -69,15 +83,27 @@ fi
 # --- Build and deploy ------------------------------------------------------------
 say "Generating program keys (first run) and syncing program IDs"
 anchor keys sync
+# The vault id has one source, the program's declare_id!: the SDK, the IDL and Anchor.toml follow it, or nothing is built.
+node client/scripts/vaults-id.mjs sync
+node client/scripts/vaults-id.mjs check
 say "Building (SBF, SBPFv3)"
+# Every program with the devnet feature: devnet program ids and constants, and opening windows allowed.
 # The zk program has dev verifying keys, so it only builds with --features devnet (CIR-1). `anchor deploy` below
 # also deploys it, so it is built here, with the feature, rather than left out (a stale .so must never be deployed).
+# The same goes for the vault program, which is devnet only: without the feature it refuses to create a vault.
 require_sbf_toolchain
-sbf_build -p ringside_launch && sbf_build -p ringside_perps && sbf_build -p ringside_zk_perps -- --features devnet
-require_sbpfv3 target/deploy/ringside_launch.so target/deploy/ringside_perps.so target/deploy/ringside_zk_perps.so
+sbf_build -p ringside_launch -- --features devnet && sbf_build -p ringside_perps -- --features devnet && sbf_build -p ringside_zk_perps -- --features devnet && sbf_build -p ringside_vaults -- --features devnet
+require_sbpfv3 target/deploy/ringside_launch.so target/deploy/ringside_perps.so target/deploy/ringside_zk_perps.so target/deploy/ringside_vaults.so
 say "Running unit and integration tests"
 cargo test --quiet --workspace --exclude ringside_zk_perps
 cargo test --quiet -p ringside_zk_perps --features devnet   # the zk program needs the feature (CIR-1)
+say "Checking that no ZK position would be stranded"
+# The same public devnet that `--provider.cluster devnet` deploys to, whatever RPC_URL says.
+zk_drain_gate . https://api.devnet.solana.com "$(solana address -k target/deploy/ringside_zk_perps-keypair.json)" --so "$PWD/target/deploy/ringside_zk_perps.so" --allow-new $STRAND $NOMARKETS \
+  || { echo "Not deploying: the drain check did not pass (see docs/zk-bls12381-cutover.md)." >&2; exit 1; }
+say "Checking that every launch curve is at the current size"
+zk_curve_gate . https://api.devnet.solana.com \
+  || { echo "Not deploying: resize the curves first (bash scripts/upgrade.sh)." >&2; exit 1; }
 say "Deploying to devnet"
 anchor deploy --provider.cluster devnet
 
@@ -94,7 +120,10 @@ ANCHOR_PROVIDER_URL="$RPC" ANCHOR_WALLET="$WALLET" npx tsx scripts/bootstrap-dev
 
 cat <<MSG
 
-Deployed. To run the services against devnet:
+Deployed. Vaults need their config once before anyone can create one (it asks before sending):
+  cd client && npx tsx scripts/init-vaults-config.ts <mock USDC mint from devnet-deployment.json>
+
+To run the services against devnet:
   cd client
   PERPS_PROGRAM_ID=$PERPS_ID RPC_URL=$RPC KEEPER_KEY=<base58 secret> USDC_MINT=<from devnet-deployment.json> npm run keeper
   PERPS_PROGRAM_ID=$PERPS_ID RPC_URL=$RPC RELAYER_KEY=<base58 secret> npm run relayer

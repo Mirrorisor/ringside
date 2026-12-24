@@ -1,10 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { loadConfigFromFile } from "vite";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { Connection, Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction } from "@solana/web3.js";
+import { ComputeBudgetProgram, Connection, Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction } from "@solana/web3.js";
 import { fillCloseIx, fillOpenIx, zkProgram } from "../dist/zk/index.js";
+import { ZK_FILL_CU_LIMITS } from "../dist/zk/program.js";
 import { createHermesProxy } from "../dist/zk/hermes-proxy.js";
 import { PythFillStopped, WORMHOLE_ID, checkPythTransactions, proxyHermes, pythSelfFill } from "../dist/zk/page/pythfill.js";
 import { closeInstructions, leftoversFor, liveLeftovers, recoverLeftovers, rememberLeftover, LEFTOVER_SETTLE_MS } from "../dist/zk/page/pythleftovers.js";
@@ -18,10 +21,10 @@ const FEED = "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d";
 const T_REQ = 1_000_000;
 const wallet = Keypair.generate();
 
-/** A Hermes accumulator update with a 13-signature VAA and one price message. */
-function accumulator({ publish = T_REQ + 1, prev = T_REQ, conf = 1_000n, feed = FEED, updates = 1 } = {}) {
-  const vaa = Buffer.alloc(6 + 13 * 66 + 133, 7);
-  vaa[0] = 1; vaa.writeUInt32BE(4, 1); vaa[5] = 13;
+/** A Hermes accumulator update with a signed VAA (13 signatures unless said) and one price message. */
+function accumulator({ publish = T_REQ + 1, prev = T_REQ, conf = 1_000n, feed = FEED, updates = 1, signatures = 13 } = {}) {
+  const vaa = Buffer.alloc(6 + signatures * 66 + 133, 7);
+  vaa[0] = 1; vaa.writeUInt32BE(4, 1); vaa[5] = signatures;
   const m = Buffer.alloc(85);
   Buffer.from(feed, "hex").copy(m, 1);
   m.writeBigInt64BE(15_000_000_000n, 33); m.writeBigUInt64BE(conf, 41); m.writeInt32BE(-8, 49);
@@ -80,7 +83,7 @@ const disc = (n) => createHash("sha256").update(`global:${n}`).digest().subarray
 
 const run = (p, chain, o = {}) => pythSelfFill({
   kind: "open", hermes: p.hermes, feedHex: FEED, tReq: T_REQ, receiver: o.receiver ?? receiver, chain, wallet: wallet.publicKey, zkProgramId: PROGRAM,
-  sign: o.sign ?? (async (tx) => { o.signed?.push(tx); tx.partialSign(wallet); return tx; }), consumer: o.consumer ?? fillOpen, sleep: async () => {}, store: o.store,
+  sign: o.sign ?? (async (tx) => { o.signed?.push(tx); tx.partialSign(wallet); return tx; }), consumer: o.consumer ?? fillOpen, sleep: async () => {}, store: o.store, still: o.still,
 });
 
 for (const [kind, consumer, name] of [["open", fillOpen, "fill_open"], ["close", fillClose, "fill_close"]]) {
@@ -185,6 +188,52 @@ test("a foreign instruction, wherever it comes from, is refused before signing",
   p.close();
 });
 
+const cuLimit = (tx) => tx.instructions.find((i) => i.programId.equals(ComputeBudgetProgram.programId) && i.data[0] === 2).data.readUInt32LE(1);
+
+test("each transaction's compute limit covers its own work: the signatures in this VAA and the measured fill", async () => {
+  for (const [kind, consumer, fillCu] of [["open", fillOpen, ZK_FILL_CU_LIMITS.fillOpen], ["close", fillClose, ZK_FILL_CU_LIMITS.fillClose]]) {
+    for (const signatures of [3, 13]) {
+      const p = await viaProxy(accumulator({ signatures }));
+      const f = fakeChain();
+      await pythSelfFill({ kind, hermes: p.hermes, feedHex: FEED, tReq: T_REQ, receiver, chain: f.chain, wallet: wallet.publicKey, zkProgramId: PROGRAM, sign, consumer, sleep: async () => {} });
+      const has = (t, program, name) => t.instructions.some((i) => i.programId.equals(program) && (!name || i.data.subarray(0, 8).equals(disc(name))));
+      const verify = f.sent.find((t) => has(t, WORMHOLE_ID, "verify_encoded_vaa_v1"));
+      const fill = f.sent.find((t) => has(t, PROGRAM));
+      // secp256k1_recover costs 25,000 units a signature.
+      assert.ok(cuLimit(verify) >= 25_000 * signatures + 30_000, `verify with ${signatures}: ${cuLimit(verify)}`);
+      assert.ok(cuLimit(fill) >= fillCu);
+      assert.ok(cuLimit(fill) <= fillCu + 40_000 + 25_000 * signatures + 130_000, `not a blanket limit: ${cuLimit(fill)}`);
+      for (const t of f.sent.slice(0, -1)) assert.ok(cuLimit(t) <= 1_400_000);
+      p.close();
+    }
+  }
+});
+
+test("a wallet that changes during the fill is asked for nothing more, and nothing it already signed is sent", async () => {
+  const p = await viaProxy(accumulator());
+  const gone = () => { throw new Error("wallet changed"); };
+  // Changed before the first prompt.
+  let f = fakeChain(), signed = [];
+  await assert.rejects(() => run(p, f.chain, { signed, still: gone }), /wallet changed/);
+  assert.equal(signed.length + f.sent.length, 0);
+  // Changed while the wallet was open: signed, not sent.
+  let changed = false;
+  f = fakeChain(); const store = memStore();
+  await assert.rejects(() => run(p, f.chain, { store, still: () => { if (changed) gone(); }, sign: async (tx) => { changed = true; return sign(tx); } }), /wallet changed/);
+  assert.equal(f.sent.length, 0);
+  assert.equal(leftoversFor(store, wallet.publicKey).length, 0, "nothing can land");
+  // Changed after the first transaction: no further prompt, the clean-up included, and the accounts stay on record.
+  f = fakeChain(); let prompts = 0;
+  const after = memStore();
+  await assert.rejects(() => run(p, f.chain, { store: after, still: () => { if (f.sent.length) gone(); }, sign: async (tx) => { prompts++; return sign(tx); } }), /wallet changed/);
+  assert.equal(prompts, 1);
+  assert.equal(f.sent.length, 1);
+  assert.equal(leftoversFor(after, wallet.publicKey).length, 1);
+  await assert.rejects(() => recoverLeftovers({ store: after, wallet: wallet.publicKey, chain: f.chain, sign: async (tx) => { prompts++; return sign(tx); }, still: gone }), /wallet changed/);
+  assert.equal(prompts, 1);
+  p.close();
+});
+
 const memStore = () => { const m = new Map(); return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => void m.set(k, v) }; };
 const sign = async (tx) => { tx.partialSign(wallet); return tx; };
 
@@ -256,4 +305,17 @@ test("damaged or unavailable storage does not break anything", async () => {
   const junk = memStore();
   rememberLeftover(junk, { wallet: wallet.publicKey.toBase58(), encodedVaa: "not a key", priceUpdate: "y", at: 1 });
   assert.deepEqual(leftoversFor(junk, wallet.publicKey), []);
+});
+
+test("a build without the Hermes proxy setting leaves the receiver SDK out of the page", async () => {
+  const client = fileURLToPath(new URL("../", import.meta.url));
+  const had = process.env.VITE_ZK_HERMES_PROXY;
+  const alias = async (value) => {
+    if (value === undefined) delete process.env.VITE_ZK_HERMES_PROXY; else process.env.VITE_ZK_HERMES_PROXY = value;
+    return (await loadConfigFromFile({ command: "build", mode: "production" }, `${client}vite.config.ts`, client, "silent")).config.resolve.alias["@pythnetwork/pyth-solana-receiver"];
+  };
+  try {
+    for (const off of [undefined, "", "0", "true"]) assert.match(await alias(off), /src[\\/]zk[\\/]page[\\/]pyth-off\.ts$/, String(off));
+    assert.equal(await alias("1"), undefined, "the same value the page reads");
+  } finally { if (had === undefined) delete process.env.VITE_ZK_HERMES_PROXY; else process.env.VITE_ZK_HERMES_PROXY = had; }
 });

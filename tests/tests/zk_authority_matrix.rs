@@ -46,7 +46,8 @@ impl Env {
         }
     }
 
-    /// Each instruction the market authority controls, signed by `who` (lp_withdraw pays into `dest`).
+    /// Each instruction the market authority controls, signed by `who` (lp_withdraw pays into `dest`, lp_deposit pays from it).
+    /// `idl_partition_is_complete` fails when the program gains an instruction that is in neither this list nor `NOT_MARKET_AUTHORITY`.
     fn authority_calls(&self, who: Pubkey, dest: Pubkey) -> Vec<(&'static str, Instruction)> {
         vec![
             ("set_mark", self.authority_ix(who, zk::instruction::SetMark { mark_q64: TEST_MARK_Q64 }.data())),
@@ -57,7 +58,43 @@ impl Env {
             ("cancel_insurance_sweep", self.authority_ix(who, zk::instruction::CancelInsuranceSweep {}.data())),
             ("execute_insurance_sweep", self.authority_ix(who, zk::instruction::ExecuteInsuranceSweep {}.data())),
             ("lp_withdraw", self.lp_withdraw_ix(who, dest, 1)),
+            ("init_market_ext", self.init_ext_ix_by(who)),
+            ("resolve_stuck_open", self.resolve_stuck_ix(1, who)),
+            ("lp_deposit", self.lp_deposit_ix_by(who, dest, 1)),
         ]
+    }
+
+    fn init_ext_ix_by(&self, authority: Pubkey) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::InitMarketExt { authority, market: self.market, ext: self.ext_key(), system_program: solana_sdk::system_program::ID }
+                .to_account_metas(None),
+            data: zk::instruction::InitMarketExt {}.data(),
+        }
+    }
+
+    fn lp_deposit_ix_by(&self, depositor: Pubkey, depositor_usdc: Pubkey, amount: u64) -> Instruction {
+        Instruction {
+            program_id: zk::ID,
+            accounts: zk::accounts::LpDeposit { depositor, market: self.market, vault: self.vault, depositor_usdc, token_program: spl_token::ID }
+                .to_account_metas(None),
+            data: zk::instruction::LpDeposit { amount }.data(),
+        }
+    }
+
+    /// Sends one authority call. `init_market_ext` needs a market without its extension, so that account is taken away for the call.
+    async fn call(&mut self, name: &str, ix: Instruction, signer: &Keypair) -> Option<u32> {
+        let ext = self.ext_key();
+        let saved = self.ctx.banks_client.get_account(ext).await.unwrap().unwrap();
+        if name == "init_market_ext" {
+            self.ctx.set_account(&ext, &solana_sdk::account::Account::default().into());
+        }
+        self.warp(1).await;
+        let got = custom(self.send(&[ix], &[signer]).await);
+        if name == "init_market_ext" {
+            self.ctx.set_account(&ext, &saved.into());
+        }
+        got
     }
 
     async fn hand_over(&mut self, to: &Keypair) {
@@ -83,6 +120,8 @@ impl Env {
 async fn after_a_handover_the_old_key_is_refused_everywhere_and_the_new_key_passes_the_authority_check() {
     let mut env = setup().await;
     env.ready().await;
+    // A pending open, for resolve_stuck_open.
+    env.request(1, &open_fixture("open_long_ok"), 1).await.unwrap();
     let old = env.authority.insecure_clone();
     let old_dest = Pubkey::new_unique();
     env.ctx.set_account(&old_dest, &packed_token(old.pubkey(), 0).into());
@@ -90,14 +129,12 @@ async fn after_a_handover_the_old_key_is_refused_everywhere_and_the_new_key_pass
     env.hand_over(&new).await;
 
     for (name, ix) in env.authority_calls(old.pubkey(), old_dest) {
-        env.warp(1).await;
-        let got = custom(env.send(&[ix], &[&old]).await);
+        let got = env.call(name, ix, &old).await;
         assert_eq!(got, Some(code(ZkError::Unauthorized)), "{name}: the old authority must be refused");
     }
     for (name, ix) in env.authority_calls(new.pubkey(), new_dest) {
-        env.warp(1).await;
         // The call may still fail for its own reasons (no sweep pending, nothing to withdraw yet), never on authority.
-        let got = custom(env.send(&[ix], &[&new]).await);
+        let got = env.call(name, ix, &new).await;
         assert_ne!(got, Some(code(ZkError::Unauthorized)), "{name}: the new authority must pass the authority check");
     }
     assert_eq!(env.token_balance(old_dest).await, 0, "the old authority withdrew nothing");
@@ -156,4 +193,28 @@ async fn a_proposal_on_one_market_cannot_be_accepted_on_another() {
     let ix = env.accept_ix_on(b.pubkey(), env.market, env.ext_key());
     env.send(&[ix], &[&b]).await.unwrap();
     assert_eq!(env.market().await.authority, b.pubkey());
+}
+
+/// Instructions the market authority does not control: anyone, the position's owner or delegate, a keeper, the program's upgrade authority
+/// (`init_market`) or a proposed successor (`accept_market_authority`).
+const NOT_MARKET_AUTHORITY: &[&str] = &[
+    "accept_market_authority", "clear_refresher", "close_account", "close_keyring", "crank_funding", "fill_close", "fill_open", "forfeit",
+    "init_keyring", "init_market", "mark_out_of_range", "observe_in_range", "put_keyring_envelope", "refresh", "refresh_delegated",
+    "refund_outdated", "rekey_keyring", "remove_keyring_envelope", "repay_insurance", "request_close", "request_open", "set_keyring_secrets", "set_refresher",
+    "settle", "sweep_unclaimed", "withdraw_claim",
+    // Sessions: the position's owner or their session key.
+    "create_session", "disable_session", "refresh_session", "request_close_session", "request_open_session", "revoke_session", "settle_session",
+];
+
+#[tokio::test]
+async fn idl_partition_is_complete() {
+    use std::collections::BTreeSet;
+    let idl: serde_json::Value = serde_json::from_str(include_str!("../../target/idl/ringside_zk_perps.json")).unwrap();
+    let all: BTreeSet<&str> = idl["instructions"].as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect();
+    let env = setup().await;
+    let covered: BTreeSet<&str> = env.authority_calls(Pubkey::new_unique(), Pubkey::new_unique()).iter().map(|c| c.0).collect();
+    let other: BTreeSet<&str> = NOT_MARKET_AUTHORITY.iter().copied().collect();
+    assert!(covered.is_disjoint(&other), "listed twice: {:?}", covered.intersection(&other).collect::<Vec<_>>());
+    let listed: BTreeSet<&str> = covered.union(&other).copied().collect();
+    assert_eq!(listed, all, "a new instruction goes into authority_calls if the market authority controls it, else NOT_MARKET_AUTHORITY");
 }

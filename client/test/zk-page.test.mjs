@@ -1,4 +1,10 @@
 import test from "node:test";
+import { Keypair } from "@solana/web3.js";
+import { deriveKeys } from "../dist/zk/keys.js";
+import { newOpening, positionOpening } from "../dist/zk/opening.js";
+import { openMemo } from "../dist/zk/memo.js";
+import { commitment } from "../dist/zk/commit.js";
+import { openWitness } from "../dist/zk/inputs.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
@@ -66,11 +72,13 @@ test("a position is recovered from its chain account and decrypted memo", () => 
   assert.equal("nextAccountId" in s, false, "no highest+1 counter: ids are random");
 });
 
-test("a memo that does not open is reported as not yours, without a crash", () => {
+test("a memo that does not open is reported as one this sign-in cannot open, without a crash", () => {
   const s = ready([{ chain: chain({ account: "Foreign1", accountId: 7n }), memo: null }, { chain: chain(), memo: memo() }]);
   assert.deepEqual(s.notYours, ["Foreign1"]);
   assert.equal(s.positions.length, 1);
-  assert.match(COPY.notYours, /not yours/i);
+  assert.match(COPY.notYours, /this sign-in can't open/i);
+  assert.match(COPY.notYours, /earlier sign-in or to someone else/i);
+  assert.doesNotMatch(COPY.notYours, /not yours/i, "it may well be the owner's, from the older unlock");
   assert.equal(s.error, null);
 });
 
@@ -607,9 +615,11 @@ test("T6 fix: the market list is called incomplete (and so asked again) after a 
   const part = await loadMarketsInfo("https://x", fb, resp([a, { id: null, coin: "WIF", available: false }]));
   assert.equal(part.complete, false);
   assert.deepEqual(part.markets.map((m) => m.id), [1]);
-  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => { throw new Error("down"); }), { markets: fb, complete: false, fromService: false });
+  // with a social service, the build's fallback market is read for existing positions but is not one the service lists
+  const off = fb.map((m) => ({ ...m, discovered: true }));
+  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => { throw new Error("down"); }), { markets: off, complete: false, fromService: false });
   assert.deepEqual(await loadMarketsInfo("", fb, resp([a])), { markets: fb, complete: false, fromService: false });
-  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => ({ status: 404, json: async () => ({}) })), { markets: fb, complete: false, fromService: false });
+  assert.deepEqual(await loadMarketsInfo("https://x", fb, async () => ({ status: 404, json: async () => ({}) })), { markets: off, complete: false, fromService: false });
 });
 
 test("market owner: with VITE_ZK_AUTHORITY set, only that authority's markets take new positions", () => {
@@ -649,7 +659,7 @@ test("item 2: a /zk/markets entry whose address is not the market PDA of its id 
   assert.equal(info.complete, false, "a dropped entry keeps the list incomplete, so it is asked again");
   assert.equal(info.fromService, true);
   const allBad = await loadMarketsInfo("https://x", fb, async () => ({ status: 200, json: async () => ({ markets: [{ id: 4, coin: "WIF", address: "PDA5", available: true }] }) }), guard);
-  assert.deepEqual(allBad, { markets: fb, complete: false, fromService: false });
+  assert.deepEqual(allBad, { markets: fb.map((m) => ({ ...m, discovered: true })), complete: false, fromService: false });
 });
 
 test("item 3: memecoin is decided from the market's chain params, the label is only a fallback while they load", () => {
@@ -963,84 +973,25 @@ test("Pyth page: StaleMark and BadPriceAccount become plain copy; a moved price 
   assert.equal(isPriceUnavailable('{"Custom":60060}', un), false);
 });
 
-// ---- OC-03: v1 positions are recovered only on request, and kept apart from v2 ----
-test("OC-03: positions keep the key set that opened their memo; v1 recovery is a flag that sign-in resets", () => {
-  const chain = (id) => ({ account: `A${id}`, accountId: BigInt(id), status: "open", collateral: 1n, openFeePaid: 0n, entryQ64: 1n, lo: 1n, hi: 2n, rangeExpiry: 9, outOfRangeSince: 0n, graceSlots: 1n, closeMarkQ64: 0n, closedTs: 0, closeFee: 0n, fundingSnapshot: 0n, closeIndex: 0n, maxPayoutMult: 1, forfeitPenaltyBps: 0, claimWindowSecs: 1, settleWindowSecs: 1 });
-  const memo = { side: 0, N: 5n, tierIndex: 0, widthBps: 1000 };
-  let s = initialState({ ok: true, markets: [{ id: 1, coin: "SOL" }] });
-  s = reduce(s, { type: "connected", address: "W" });
-  assert.equal(s.v1, false);
-  s = reduce(s, { type: "keys-ready" });
-  s = reduce(s, { type: "scanned", entries: [{ chain: chain(1), memo, marketId: 1 }, { chain: chain(2), memo: null, marketId: 1 }] });
-  assert.deepEqual(s.positions.map((p) => [p.account, p.keySet]), [["A1", "v2"]], "an entry without a key set is v2; the v1 one is not yours until recovered");
-  assert.deepEqual(s.notYours, ["A2"]);
-  s = reduce(s, { type: "v1-keys" });
-  assert.equal(s.v1, true);
-  s = reduce(s, { type: "scanned", entries: [{ chain: chain(1), memo, marketId: 1, keySet: "v2" }, { chain: chain(2), memo: { ...memo, side: 1 }, marketId: 1, keySet: "v1" }] });
-  assert.deepEqual(s.positions.map((p) => [p.account, p.keySet]), [["A1", "v2"], ["A2", "v1"]]);
-  assert.deepEqual(s.notYours, []);
-  // A fresh sign-in (or a disconnect) starts again with v2 only: v1 is never carried over.
-  assert.equal(reduce(s, { type: "keys-ready" }).v1, false);
-  assert.equal(reduce(s, { type: "disconnect" }).v1, false);
-});
-
-test("OC-03: the page signs the v1 text only inside recoverV1, which only the recover button's click reaches", () => {
-  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
-  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
-  const fn = (name) => { const a = main.indexOf(`async function ${name}(`); assert.ok(a >= 0, name); return main.slice(a, main.indexOf("\n}\n", a)); };
-  // The v1 text is built in exactly one place, and it is recoverV1.
-  const uses = [...main.matchAll(/signInMessageV1\(/g)].map((m) => m.index);
-  assert.equal(uses.length, 1, "one call site");
-  const rec = fn("recoverV1");
-  assert.ok(main.indexOf(rec) <= uses[0] && uses[0] < main.indexOf(rec) + rec.length, "inside recoverV1");
-  assert.ok(!/\bsignInMessage\(/.test(main), "the unversioned name is not used by the page");
-  // recoverV1 is called from nowhere but the handler table, and the handler only from the button's onclick.
-  assert.equal([...main.matchAll(/\brecoverV1\(/g)].length, 2, "its definition and the handler entry");
-  assert.match(main, /recoverV1: \(\) => void recoverV1\(\)/);
-  assert.equal([...view.matchAll(/hd\.recoverV1/g)].length, 1);
-  assert.match(view, /h\("button", \{ disabled: !!s\.busy, onclick: hd\.recoverV1 \}, COPY\.recoverV1Button\)/);
-  // Sign-in, connect, scan and poll never reach it; sign-in signs the v2 text with this page's own host and the connected wallet.
-  for (const name of ["signIn", "connect", "scan", "poll", "syncSharing"]) assert.ok(!fn(name).includes("recoverV1") && !fn(name).includes("signInMessageV1"), name);
-  assert.match(fn("signIn"), /signInMessageV2\(programId, CLUSTER, siteDomain\.domain, external\.account\.address\)/);
-  // Nothing else in the page names the v1 text: not the social client, the faucet or the view.
-  for (const f of ["../src/zk/page/social.ts", "../src/zk/page/faucet.ts", "../app/private/view.ts", "../app/private/state.ts"]) {
-    assert.ok(!/signInMessageV1|signInMessage\b/.test(readFileSync(new URL(f, import.meta.url), "utf8")), f);
+// ---- OC-03: the page never signs the older unlock text (the v1 recovery card went with the proof upgrade) ----
+test("OC-03: no page code names the v1 unlock text or offers v1 recovery", () => {
+  for (const f of ["../app/private/main.ts", "../app/private/view.ts", "../app/private/state.ts", "../src/zk/page/state.ts", "../src/zk/page/copy.ts", "../src/zk/page/social.ts", "../src/zk/page/faucet.ts"]) {
+    let src;
+    try { src = readFileSync(new URL(f, import.meta.url), "utf8"); } catch { continue; }
+    assert.doesNotMatch(src, /signInMessageV1|signInMessage\b|recoverV1|keysV1/, f);
   }
-  // recoverV1 itself does nothing before the click's own checks, asks twice (determinism) and keeps the keys in memory only.
-  assert.ok(rec.includes("sameSignature(") && rec.includes("keysV1 = await deriveKeys("));
-  assert.ok(!rec.includes("localStorage") && !rec.includes("sessionStorage"));
-});
-
-test("OC-03: every action on a position uses the key set that decrypted it; a new open always uses v2", () => {
   const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
-  const fn = (name) => { const a = main.indexOf(`async function ${name}(`); assert.ok(a >= 0, name); return main.slice(a, main.indexOf("\n}\n", a)); };
-  for (const name of ["doRefresh", "doSettle", "doReveal", "doProveThesis"]) assert.match(fn(name), /keysFor\(pos\.keySet\)/, name);
-  assert.match(fn("postThesis"), /keysFor\(pos\.keySet\)/);
-  const open = fn("doOpen");
-  assert.ok(open.includes("keys!.masterSecret") && open.includes("keys!.memoKey") && !open.includes("keysV1") && !open.includes("keysFor("), "new opens: v2 keys only");
-  const scan = fn("scan");
-  assert.ok(scan.indexOf("openMemo(keys!.memoKey") > 0 && scan.indexOf("if (!memo && keysV1)") > scan.indexOf("openMemo(keys!.memoKey"), "v2 first, v1 only once recovered");
-  assert.match(scan, /out\.push\(\{ chain, memo, marketId, keySet \}\)/);
-  // close and reclaim need no secret: they do not touch either key set.
-  assert.ok(!fn("doClose").includes("keys") && !fn("doReclaim").includes("keys"));
-});
-
-test("OC-03: the recover button has its own label and the warning, and appears only on the ready step before recovery", () => {
-  assert.equal(COPY.recoverV1Button, "Recover positions opened before 16 Dec");
-  assert.equal(COPY.recoverV1Warning, "Only do this on app.ringsideperps.com");
-  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
-  assert.match(view, /if \(s\.step === "ready" && !s\.v1\) out\.push\(.*COPY\.recoverV1Title.*COPY\.recoverV1Warning.*COPY\.recoverV1Body[\s\S]*?COPY\.recoverV1Button/);
-  // The ordinary sign-in copy does not mention the old text, and the sign-in button is a different handler.
-  assert.match(view, /onclick: hd\.signIn,/);
+  assert.match(main, /signInMessageV2\(programId, CLUSTER, siteDomain\.domain/);
 });
 
 // ---- OC-07 self-fill, late opens and ZKP-04 claim rows ----------------------------------------------------------------------------
-const pendingAt = (slot, o = {}) => {
+const plainPendingAt = (slot, o = {}) => {
   let s = reduce(initialState({ ok: true }), { type: "connected", address: "Trader1" });
   s = reduce(s, { type: "keys-ready" });
   s = reduce(s, { type: "market", market: { ...market, fillDelaySlots: 2, openWindowSlots: 100, priceKind: "authority", ...o }, slot, now: 10_000 });
   return reduce(s, { type: "scanned", entries: [{ chain: chain({ status: "pendingOpen", requestSlot: 1_000n }), memo: memo() }] });
 };
+const pendingAt = plainPendingAt;
 
 test("the page offers 'Fill it now' 30 slots after the earliest fill slot, only while the open is pending", () => {
   assert.equal(SELF_FILL_AFTER_SLOTS, 30n);
@@ -1052,9 +1003,10 @@ test("the page offers 'Fill it now' 30 slots after the earliest fill slot, only 
 });
 
 test("the fill offer on a Pyth market; none for a request in the stuck range, or after a final answer", () => {
+  const pendingAt = (slot, o) => ({ ...plainPendingAt(slot, o), pythFills: true });
   assert.deepEqual(selfFillTargets(pendingAt(1_032, { priceKind: "pyth" })), [{ account: "AcctA", marketId: 0 }], "Pyth: the page posts the update itself");
   assert.deepEqual(selfFillTargets(pendingAt(1_032, { priceKind: "perpsMarket" })), []);
-  const closing = (priceKind) => selfFillTargets({ ...ready([{ chain: chain({ status: "pendingClose", requestSlot: 1_000n }), memo: memo() }]), slot: 1_032n, views: { 0: { ...market, fillDelaySlots: 2, openWindowSlots: 150, priceKind } } });
+  const closing = (priceKind) => selfFillTargets({ ...ready([{ chain: chain({ status: "pendingClose", requestSlot: 1_000n }), memo: memo() }]), pythFills: true, slot: 1_032n, views: { 0: { ...market, fillDelaySlots: 2, openWindowSlots: 150, priceKind } } });
   assert.deepEqual(closing("pyth"), [{ account: "AcctA", marketId: 0 }], "a pending close on a Pyth market");
   assert.deepEqual(closing("authority"), [], "Authority closes stay with the keeper");
   assert.deepEqual(selfFillTargets(pendingAt(1_032, { priceKind: undefined })), [], "unknown source: no offer");
@@ -1077,6 +1029,35 @@ test("the page never fills on its own: only the button does, after a simulation,
   assert.match(main, /fillNow: \(a: string\) => void doSelfFill\(a\)/);
   const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
   assert.match(view, /selfFillOffer\(s, p\)[\s\S]{0,400}hd\.fillNow/);
+});
+
+test("with no Hermes proxy configured, the offer is exactly main's: a pending open on an Authority market and nothing on Pyth", () => {
+  const closing = (priceKind) => ({ ...ready([{ chain: chain({ status: "pendingClose", requestSlot: 1_000n }), memo: memo() }]), slot: 1_032n, views: { 0: { ...market, fillDelaySlots: 2, openWindowSlots: 150, priceKind } } });
+  assert.equal(selfFillTargets(pendingAt(1_032)).length, 1, "Authority, as before");
+  assert.deepEqual(selfFillTargets(pendingAt(1_032, { priceKind: "pyth" })), []);
+  for (const k of ["pyth", "authority"]) assert.deepEqual(selfFillTargets(closing(k)), [], k);
+  assert.equal(initialState({ ok: true }).pythFills, undefined);
+  const on = initialState({ ok: true, pythFills: true });
+  assert.equal(reduce(on, { type: "disconnect" }).pythFills, true, "a build setting, not part of the wallet session");
+});
+
+test("the Pyth fill is behind the build setting: without it the page asks the proxy nothing, reads and offers no leftovers", () => {
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  // Written so Vite replaces it with a constant and the build drops the code behind it.
+  assert.match(main, /const PYTH_FILLS = \(import\.meta\.env\.VITE_ZK_HERMES_PROXY as string \| undefined\) === "1";/);
+  assert.match(main, /pythFills: PYTH_FILLS/);
+  const fn = (name) => main.slice(main.indexOf(`async function ${name}(`), main.indexOf("\n}\n", main.indexOf(`async function ${name}(`)));
+  assert.match(fn("doSelfFill"), /if \(PYTH_FILLS && m\.source\.kind === "pyth"\) return doPythSelfFill\(/);
+  for (const f of ["readLeftovers", "doRecoverRent"]) assert.match(fn(f), /^async function \w+\(\) \{\n  if \(!PYTH_FILLS \|\| !external\) return;/, f);
+  assert.equal(main.split("doPythSelfFill(").length, 3, "one definition and the one gated call");
+});
+
+test("both self-fill paths stop once the wallet is no longer the one that pressed the button", () => {
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const fn = (name) => main.slice(main.indexOf(`async function ${name}(`), main.indexOf("\n}\n", main.indexOf(`async function ${name}(`)));
+  assert.match(fn("doSelfFill"), /const still = walletStill\(\);/);
+  assert.match(fn("doSelfFill"), /await send\(ixs, async \(\) => still\(\)\);/);
+  for (const f of ["doPythSelfFill", "doRecoverRent"]) assert.match(fn(f), /\bstill\b\s*[,:}]/, f);
 });
 
 test("a late open is labelled from its own close request", () => {
@@ -1122,4 +1103,67 @@ test("an ordinary close requested in the same second as the fill is not labelled
   assert.equal(openOutcomeInLogs([ev(1, PublicKey.unique())], acct), null, "another account's event");
   assert.equal(openOutcomeInLogs(["Program data: AAAA", "Program log: x"], acct), null);
   assert.equal(openOutcomeInLogs(null, acct), null);
+});
+
+import { openOffered } from "../dist/zk/page/state.js";
+test("no open form on a market the social service does not list; a page without the service offers it", () => {
+  const s = (markets, marketId = 1) => ({ markets, marketId });
+  assert.equal(openOffered(s([{ id: 1, coin: "SOL" }]), true), true);
+  assert.equal(openOffered(s([{ id: 1, coin: "SOL", discovered: true }]), true), false, "ZK_MARKETS emptied: the fallback market");
+  assert.equal(openOffered(s([{ id: 2, coin: "BTC" }, { id: 1, coin: "#1", discovered: true }]), true), false, "a delisted market found on chain");
+  assert.equal(openOffered(s([{ id: 1, coin: "SOL", discovered: true }]), false), true, "no social service: the build's market");
+  assert.equal(openOffered(s([{ id: 1, coin: "SOL" }]), false), true);
+});
+
+// ---- before the service has answered ----
+import { startMarkets } from "../dist/zk/page/markets.js";
+
+test("with a social service the build's market is not offered before the list arrives, and a list request that hangs gives up", async () => {
+  const fallback = [{ id: 1, coin: "SOL" }];
+  assert.equal(openOffered(initialState({ ok: true, markets: startMarkets("https://x/social", fallback) }), true), false);
+  assert.equal(openOffered(initialState({ ok: true, markets: startMarkets("", fallback) }), false), true);
+  const asked = [];
+  await loadMarketsInfo("https://x/social", fallback, async (url, init) => { asked.push(init?.signal); return { status: 500, json: async () => null }; });
+  assert.ok(asked[0] instanceof AbortSignal, "the request carries a timeout");
+});
+
+// ---- the opening of a new position ----------------------------------------------------------------------------------------------
+test("zk-page: open seals the memo before proving", async () => {
+  const src = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const body = src.slice(src.indexOf("async function doOpen("), src.indexOf("const COPY_PROVING"));
+  const at = (s) => { const i = body.indexOf(s); assert.ok(i > 0, `doOpen: ${s}`); return i; };
+  assert.ok(at("newOpening(") < at("openWitness(") && at("openWitness(") < at('prove("open"') && at('prove("open"') < at("send(await requestOpenIx("));
+  assert.match(body, /commitment: be32\(opening\.commitment\)/);
+  assert.match(body, /memo: opening\.memo/);
+  assert.ok(!src.includes("sealMemo"), "the memo is sealed only inside newOpening");
+  assert.ok(!src.includes("positionSecrets"), "no position secret and salt derived apart from a memo");
+  // What doOpen does with those values: the witness commitment is the one sent, and the sent memo rebuilds it.
+  const keys = await deriveKeys(new Uint8Array(64).fill(4));
+  const account = Keypair.generate().publicKey, owner = Keypair.generate().publicKey;
+  const plain = { side: 1, N: 250_000_000n, tierIndex: 1, widthBps: 1500 };
+  const opening = await newOpening(keys, account, plain);
+  const w = await openWitness({ posSecret: opening.posSecret, salt: opening.salt, side: plain.side, N: plain.N, C: 99_000_000n, account, owner,
+    seq: 0n, paramsVersion: 1n, bandLo: 1n, bandHi: 1n, lo: 1n, hi: 1n, Fmax: 0n, maintBps: 1000n, maxLev: 5n, maxNotional: 1_000_000_000n });
+  assert.equal(w.commitment, opening.commitment.toString());
+  const memo = openMemo(keys.memoKey, account, opening.memo);
+  const back = await positionOpening(keys, account, opening.memo);
+  assert.equal(await commitment(back.posSecret, memo.side, memo.N, back.salt), opening.commitment);
+});
+
+test("zk-page: refresh, settle, reveal and prove-thesis take the opening from the account's own memo", () => {
+  const src = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  for (const name of ["doRefresh", "doSettle"]) {
+    const a = src.indexOf(`async function ${name}(`), body = src.slice(a, src.indexOf("\n}\n", a));
+    assert.match(body, /positionOpening\(keysOf\(pk\), pk, Uint8Array\.from\(a\.memo\)\)/, name);
+  }
+  for (const name of ["doReveal", "doProveThesis"]) {
+    const a = src.indexOf(`async function ${name}(`), body = src.slice(a, src.indexOf("\n}\n", a));
+    assert.match(body, /await openingOf\(account\)/, name);
+  }
+  const a = src.indexOf("async function openingOf(");
+  assert.ok(a > 0);
+  // keysOf picks the key set that opened the account, and refuses when nobody is signed in.
+  assert.match(src, /const keysOf = [^\n]*keySets\[keyFor\.get\([^\n]*\?\.keys \?\? signedIn\(\);/);
+  assert.match(src, /const signedIn = \(\): KeyMaterial => \{ if \(!keys\) throw new Error\("Sign in again/);
+  assert.match(src.slice(a, src.indexOf("\n}\n", a)), /zkAccount\.fetch\(pk\)[\s\S]*positionOpening\(keysOf\(pk\), pk, Uint8Array\.from\(a\.memo\)\)/);
 });

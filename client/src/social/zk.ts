@@ -29,7 +29,7 @@
  *      `Ringside reveal v1\naccount: <account>\nowner: <owner>\nposition: public`, built HERE from the request's account and the session wallet,
  *      so a signature made for another account, another owner or another wallet fails;
  *   2. the on-chain `ZkAccount.owner` must equal that wallet;
- *   3. Poseidon4(posSecret, side, N, salt) must equal the on-chain commitment.
+ *   3. `commitment(posSecret, side, N, salt)` (src/zk/commit.ts) must equal the on-chain commitment.
  * Thesis proofs (src/zk/thesisseal.ts): a sealed thesis shows only that the author held a live position in that market when posting. The side is
  * proved later, only once the position has closed (when it follows from the public settle anyway): the seal's hash must match, and the opening
  * must match the commitment the account held at posting. The opening is checked and dropped, as in a reveal.
@@ -70,6 +70,8 @@ export interface ZkAccountView {
   collateral: bigint;
   tierIndex: number;
   status: ZkStatus;
+  /** Its proof version or keys differ from the IDL's: it cannot be settled, only refunded without PnL. */
+  outdated?: boolean;
   closeMarkQ64: bigint;
   /** The market's current public mark (Q64). */
   markQ64: bigint;
@@ -320,6 +322,8 @@ export function createZkSocial(o: { programId: string; cluster: "devnet" | "main
     const shows = new Map<string, boolean>();
     const showPnl = (w: string) => { if (!shows.has(w)) shows.set(w, store.getZkShowPnl(w)); return shows.get(w)!; };
     const positions = rows.flatMap((r, i) => {
+      // A row of a market that is no longer listed (one of an older program, say) is left out even when its account cannot be found.
+      if (!markets.has(r.market)) return [];
       const v = views[i];
       // A row is only shown while the chain still holds the position it was verified against: an account closed and reopened (same address, new
       // commitment) or a market no longer listed is dropped, so an old public position is never attached to a new one.
@@ -331,6 +335,8 @@ export function createZkSocial(o: { programId: string; cluster: "devnet" | "main
       if (!v) return { ...base, status: "unknown", pnlHidden: false };
       const N = BigInt(r.N), E = BigInt(r.entryQ64);
       const settled = v.status === "closed" || v.status === "forfeited" || v.status === "done";
+      // An outdated position is never paid its PnL. A Done one may have been settled before the upgrade.
+      if (v.outdated && v.status !== "done") return { ...base, status: v.status, pnlHidden: false };
       if (!settled) {
         return { ...base, status: v.status, markQ64: v.markQ64.toString(), pnlHidden: false, ...(v.markQ64 > 0n ? { livePnl: quantoPnl(r.side, N, E, v.markQ64).toString() } : {}) };
       }
@@ -339,7 +345,9 @@ export function createZkSocial(o: { programId: string; cluster: "devnet" | "main
       return { ...base, status: v.status, pnlHidden: !show, ...(show && v.closeMarkQ64 > 0n ? { closedPnl: quantoPnl(r.side, N, E, v.closeMarkQ64).toString() } : {}) };
     }
     // Only theses about a listed market: one posted before a market was delisted is hidden, as its positions are.
-    const theses = store.listZkTheses(coin, FEED_THESES).filter((t) => listedCoins.has(t.coin.toUpperCase()));
+    const thesisRows = store.listZkTheses(coin, FEED_THESES);
+    const complete = rows.length < FEED_POSITIONS && thesisRows.length < FEED_THESES;
+    const theses = thesisRows.filter((t) => listedCoins.has(t.coin.toUpperCase()));
     const cited = new Map<string, ZkAccountView | null | undefined>();
     const accts = [...new Set(theses.map((t) => t.account).filter((a): a is string => !!a))];
     for (let i = 0; i < accts.length; i += FETCH_BATCH) {
@@ -354,7 +362,7 @@ export function createZkSocial(o: { programId: string; cluster: "devnet" | "main
       const v = cited.get(t.account);
       return v && commitment !== null && hexOf(v.commitment) === commitment ? t : { ...t, account: null };
     });
-    return { positions, theses: out };
+    return { positions, theses: out, complete };
   }
 
   async function viewKey(ctx: ZkRouteCtx) {

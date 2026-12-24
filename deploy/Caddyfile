@@ -74,6 +74,67 @@
 		rewrite /private /private.html
 		header >Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self' {$ZK_CONNECT_SRC:https://api.devnet.solana.com wss://api.devnet.solana.com}; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
 		header Cache-Control "no-cache"
+		# Page hardening (passkey plan): passkeys only from this page itself, never from a frame, and no other origin may embed its files.
+		# The passkeys' RP ID is this app's host (app.ringsideperps.com), so every page served on it, not only this one, is trusted with them.
+		header >Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=(), publickey-credentials-get=(self), publickey-credentials-create=(self)"
+		header Cross-Origin-Resource-Policy "same-origin"
+		# Proving keys are not a type Caddy compresses by itself. The page keeps them in Cache Storage, so this only speeds up the first download.
+		# Without a type the file server gives a .zkey none, and the rule below would leave it uncompressed.
+		@zkkey path /zk/*.zkey
+		header @zkkey Content-Type application/octet-stream
+		@zkfiles path /zk/*
+		encode @zkfiles {
+			zstd
+			gzip
+			match {
+				header Content-Type application/*
+			}
+		}
+		file_server
+	}
+
+	# The PREVIOUS pilot build, kept while positions on an older program drain (docs/zk-bls12381-cutover.md, path B): a copy of the old /opt/ringside/zk-pilot
+	# at /opt/ringside/zk-pilot-old, with its own zk/ proving files. The page asks for them as ./zk/..., so the trailing slash matters. Absent or empty: 404.
+	redir /private-old /private-old/ 308
+	handle_path /private-old/* {
+		root * /srv/zk-pilot-old
+		rewrite / /private.html
+		header >Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self' {$ZK_CONNECT_SRC:https://api.devnet.solana.com wss://api.devnet.solana.com}; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
+		header Cache-Control "no-cache"
+		# Proving keys are not a type Caddy compresses by itself. The page keeps them in Cache Storage, so this only speeds up the first download.
+		# Without a type the file server gives a .zkey none, and the rule below would leave it uncompressed.
+		@zkkey path /zk/*.zkey
+		header @zkkey Content-Type application/octet-stream
+		@zkfiles path /zk/*
+		encode @zkfiles {
+			zstd
+			gzip
+			match {
+				header Content-Type application/*
+			}
+		}
+		file_server
+	}
+	handle /zk-pilot-old/* {
+		respond 404
+	}
+
+	# Passkey spike (docs/superpowers/specs/2026-12-14-passkey-spike.md): a throwaway test page for real phones, computers and wallets. Matches only
+	# when the operator copied the spike build to /opt/ringside/passkey-spike (mounted at /srv/passkey-spike); otherwise every path answers as before.
+	# Its files live under /passkey-spike/, apart from the app's /assets, and its CSP allows no connection at all.
+	@passkeyspike {
+		path /passkey-spike /passkey-spike/*
+		file {
+			root /srv/passkey-spike
+			try_files /passkey-spike.html
+		}
+	}
+	handle @passkeyspike {
+		root * /srv
+		@spikepage path /passkey-spike /passkey-spike/
+		rewrite @spikepage /passkey-spike/passkey-spike.html
+		header >Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
+		header Cache-Control "no-cache"
 		file_server
 	}
 
@@ -83,14 +144,20 @@
 		respond 404
 	}
 
+	# Hashed assets only: the app's, then the pilot page's chunks (absent unless the pilot build was copied there), then the previous pilot build's.
+	# A missing one is a 404, never the app's index, and is not marked immutable.
+	handle /assets/* {
+		root * /srv
+		@built file {path} /zk-pilot{path} /zk-pilot-old{path}
+		header @built Cache-Control "public, max-age=31536000, immutable"
+		try_files {path} /zk-pilot{path} /zk-pilot-old{path}
+		file_server
+	}
+
 	handle {
 		root * /srv
-		@assets path /assets/*
-		header @assets Cache-Control "public, max-age=31536000, immutable"
-		@html not path /assets/*
-		header @html Cache-Control "no-cache"
-		# /zk-pilot{path}: the pilot page's hashed chunks (absent unless the pilot build was copied there), then the app's index.
-		try_files {path} /zk-pilot{path} /index.html
+		header Cache-Control "no-cache"
+		try_files {path} /index.html
 		file_server
 	}
 }

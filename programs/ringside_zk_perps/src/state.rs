@@ -3,6 +3,8 @@ use ringside_launch::Curve;
 use ringside_perps::pyth;
 use ringside_perps::Market as PerpsMarket;
 
+use crate::proof::{KEYS_FINGERPRINT, PROOF_VERSION};
+
 pub const ZK_MARKET_SEED: &[u8] = b"zkmarket";
 pub const ZK_VAULT_SEED: &[u8] = b"zkvault";
 
@@ -159,6 +161,13 @@ pub struct ZkAccount {
     /// the unix time of the request instead: a Pyth price must have been published after it to fill.
     pub closed_ts: i64,
     pub bump: u8,
+    /// The proof version (`vk::PROOF_VERSION`) this position was opened under. 0 is never valid.
+    pub proof_version: u8,
+    /// The fingerprint of the verifying keys (`vk::KEYS_FINGERPRINT`) this position was opened under. Two key sets that were given the
+    /// same version number still differ here.
+    pub keys_fingerprint: [u8; 8],
+    /// Zeroed; room for later fields without a resize.
+    pub _reserved: [u8; 7],
 }
 
 /// One authority mark posting in `ZkMarketExt::marks`.
@@ -279,6 +288,36 @@ impl ZkMarket {
         self.liable_tier_total = self.liable_tier_total.checked_sub(tier).ok_or(ZkError::Overflow)?;
         self.liable_payout_total = self.liable_payout_total.checked_sub(liability).ok_or(ZkError::Overflow)?;
         Ok(())
+    }
+
+    /// The bookkeeping of `refund_outdated`: ends an outdated position and returns what its owner gets back. The amount depends only on
+    /// what the account already records, never on a price or on who calls or when. `by_owner`: the owner signed; anyone else has to wait
+    /// (`outdated_refund_opens_after`). The money is the account's own escrow, so `lp_capital` does not move; a forfeited position's
+    /// recorded penalty goes to insurance, as at settle. Nothing is changed when this errors in a transaction (it is rolled back).
+    pub fn end_outdated(&mut self, a: &mut ZkAccount, by_owner: bool, now: i64) -> Result<u64> {
+        require!(a.proof_outdated(), ZkError::ProofNotOutdated);
+        let (refund, penalty) = match a.status {
+            // Never opened: the whole tier, open fee included, as every `fill_open` refund.
+            Status::PendingOpen => (a.collateral.checked_add(a.open_fee_paid).ok_or(ZkError::Overflow)?, 0),
+            Status::Open | Status::PendingClose | Status::Closed => (a.collateral, 0),
+            Status::Forfeited => {
+                let penalty = a.late_claim_penalty(a.collateral);
+                (a.collateral - penalty, penalty)
+            }
+            Status::Done => return err!(ZkError::WrongStatus),
+        };
+        if !by_owner {
+            require!(a.outdated_refund_opens_after().is_none_or(|t| now > t), ZkError::ClaimWindowOpen);
+        }
+        if matches!(a.status, Status::Open | Status::PendingClose) {
+            self.open_accounts = self.open_accounts.checked_sub(1).ok_or(ZkError::Overflow)?;
+        }
+        self.insurance = self.insurance.checked_add(penalty).ok_or(ZkError::Overflow)?;
+        self.release(a.max_liability(), a.tier())?;
+        // Neither a close mark nor P0 describes a refund: a Done account's close_mark_q64 is 0 after one.
+        a.close_mark_q64 = 0;
+        a.status = Status::Done;
+        Ok(refund)
     }
 
     pub fn apply(&mut self, p: &MarketParams) {
@@ -424,6 +463,46 @@ pub enum ZkError {
     /// Appended: the stuck-open backstop.
     #[msg("the request's fill price can still be shown on chain: it is ended by fill_open, not by the backstop")]
     FillEvidenceAvailable,
+    /// Appended: a position whose proofs an upgrade retired.
+    #[msg("this position was opened under an earlier proof version: use refund_outdated")]
+    ProofOutdated,
+    #[msg("this position was opened under the current proof version: it has nothing to refund here")]
+    ProofNotOutdated,
+    /// Appended (sessions): the session errors follow every earlier code, so none of those moves.
+    #[msg("a session key must be a real key other than the owner")]
+    SessionBadKey,
+    #[msg("session terms out of range: 1 to 4 distinct markets, at least one open and a float above zero")]
+    SessionBadTerms,
+    #[msg("a session must end after the current slot and within about 7 days")]
+    SessionBadExpiry,
+    #[msg("this session has expired")]
+    SessionExpired,
+    #[msg("this session may not open on that market")]
+    SessionMarketNotListed,
+    #[msg("this session may not open at that tier")]
+    SessionTierTooHigh,
+    #[msg("this session has used all its opens")]
+    SessionOpensUsed,
+    #[msg("the position does not belong to this session's owner")]
+    SessionWrongOwner,
+    #[msg("the market's mint is not the session float's mint")]
+    SessionWrongMint,
+    #[msg("the session float cannot pay this tier")]
+    SessionFloatTooLow,
+    #[msg("this session did not open the position and may not manage all of the owner's positions")]
+    SessionNotOpener,
+    #[msg("a session settles only into the owner's associated token account")]
+    SessionWrongDest,
+    #[msg("the session was re-created since this request was signed")]
+    SessionStale,
+    #[msg("a session cannot be revoked in the slot it was created in")]
+    SessionTooNew,
+    #[msg("sessions are not enabled in this build")]
+    SessionsDisabled,
+    #[msg("this session may not take that much for one open")]
+    SessionAmountTooHigh,
+    #[msg("this session was written by a newer program version")]
+    SessionUnknownVersion,
 }
 
 /// Moves the funding index to `now` (`rate_per_hour` capped at the maximum, never decreasing). Every
@@ -483,6 +562,39 @@ impl ZkAccount {
     /// What this account can at most be paid: its tier (collateral plus open fee) times its own cap multiple.
     pub fn max_liability(&self) -> u128 {
         (self.collateral as u128 + self.open_fee_paid as u128) * (self.max_payout_mult as u128)
+    }
+
+    /// Whether this position was opened under another proof version or other verifying keys than the program carries now, so none of its
+    /// proofs can verify. Either difference is enough: the version is a hand-counted number, so two key sets can share one, and the keys
+    /// can stay while the public inputs change. True from the first slot after such an upgrade, with no operator step. Only a refund can end it (`refund_outdated`, or `fill_open`
+    /// while the open is pending).
+    pub fn proof_outdated(&self) -> bool {
+        self.proof_version != PROOF_VERSION || self.keys_fingerprint != KEYS_FINGERPRINT
+    }
+
+    /// Every instruction that needs a proof, or moves a position along towards one, calls this first: an outdated position must not run
+    /// into a deadline its owner can no longer meet.
+    pub fn require_current_proof(&self) -> Result<()> {
+        require!(!self.proof_outdated(), ZkError::ProofOutdated);
+        Ok(())
+    }
+
+    /// When someone other than the owner may send an outdated position's refund: strictly after this time, or at once (`None`) for a
+    /// pending open. The owner's own window to claim or settle runs out first, so an owner who would rather wait for the old build is not
+    /// cut short, while an owner who never returns does not hold LP reserve for good. A forfeited position waits for its claim window
+    /// only: if the old build came back after that, the owner could not claim any more and anyone could sweep the collateral.
+    pub fn outdated_refund_opens_after(&self) -> Option<i64> {
+        match self.status {
+            Status::PendingOpen => None,
+            Status::Open => Some(self.range_expiry.saturating_add(self.claim_window_secs)),
+            Status::Forfeited => Some(self.closed_ts.saturating_add(self.claim_window_secs)),
+            _ => Some(self.closed_ts.saturating_add(self.settle_window_secs.max(self.claim_window_secs))),
+        }
+    }
+
+    /// The late-claim penalty of a forfeited position: `tier x forfeit_penalty_bps`, bounded by `left`, what there is to take it from.
+    pub fn late_claim_penalty(&self, left: u64) -> u64 {
+        (self.tier() * (self.forfeit_penalty_bps as u128) / 10_000).min(left as u128) as u64
     }
 
     /// Out of range now: mark below `lo` or above `hi` (the edges are inside), or the range has expired.
@@ -662,7 +774,7 @@ pub fn current_mark(market: &ZkMarket, rem: &[AccountInfo], slot: u64, now: i64)
             let ai = rem.first().ok_or(ZkError::BadPriceAccount)?;
             // Pinned to the push-oracle account: anyone can post a verified update to an account of their own,
             // older ones included, which would let a caller pick among recent prices.
-            require_keys_eq!(ai.key(), pyth::feed_account(0, &feed_id), ZkError::BadPriceAccount);
+            require_keys_eq!(ai.key(), pinned_feed_account(&feed_id), ZkError::BadPriceAccount);
             require_keys_eq!(*ai.owner, pyth::RECEIVER, ZkError::BadPriceAccount);
             let u = pyth::read_price(&ai.try_borrow_data()?, &feed_id, now).map_err(|f| match f {
                 pyth::PriceFault::Stale => error!(ZkError::StaleMark),
@@ -698,6 +810,19 @@ pub const PYTH_TARGET_MAX_SECS: i64 = 60;
 /// OC-07: slots after the open window before the authority may refund a pending open whose fill price can no longer be shown on chain
 /// (`resolve_stuck_open`; about one day).
 pub const STUCK_OPEN_SLOTS: u64 = 216_000;
+
+/// `pyth::feed_account(0, &pyth::SOL_USD_FEED_ID)`, worked out ahead of time. Finding a pinned account's address searches for its bump at run
+/// time, about 1,500 compute units a try, and SOL/USD's takes four tries: about 6,000 units on every instruction that reads its price.
+pub const SOL_USD_PINNED_FEED: Pubkey = pubkey!("7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE");
+
+/// The account a Pyth market pins its price to: the push oracle's shard-0 account for `feed_id` (SOL/USD's from the constant above).
+pub fn pinned_feed_account(feed_id: &[u8; 32]) -> Pubkey {
+    if *feed_id == pyth::SOL_USD_FEED_ID {
+        SOL_USD_PINNED_FEED
+    } else {
+        pyth::feed_account(0, feed_id)
+    }
+}
 
 /// A Full-verified Pyth PriceUpdateV2 as stored, with no age or confidence check (`parse_pyth_update`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -903,9 +1028,12 @@ pub fn resolve_open_target(m: &ZkMarket, ext: &ZkMarketExt, a: &ZkAccount, rem: 
         PriceSource::Pyth(feed_id) => {
             let ai = rem.first().ok_or(ZkError::BadPriceAccount)?;
             let u = parse_pyth_update(ai, &feed_id)?;
-            let pinned = ai.key() == pyth::feed_account(0, &feed_id);
             let deadline = earliest.saturating_add(m.max_mark_age_slots.saturating_mul(4));
-            pyth_open_target(&u, pinned, request_time(a), slot >= deadline)
+            let (t_req, deadline_passed) = (request_time(a), slot >= deadline);
+            // Whether `ai` is the pinned account matters only for an update not newer than the request once the stale deadline has passed
+            // (see `pyth_open_target`), so the address is only worked out then.
+            let pinned = deadline_passed && u.publish_time <= t_req && ai.key() == pinned_feed_account(&feed_id);
+            pyth_open_target(&u, pinned, t_req, deadline_passed)
         }
         PriceSource::PerpsMarket(_) => err!(ZkError::PriceSourceDisabled),
     }
@@ -971,7 +1099,7 @@ pub fn no_usable_price(e: &Error, market: &ZkMarket, rem: &[AccountInfo]) -> boo
     }
     let PriceSource::Pyth(feed_id) = market.price_source else { return false };
     (is(ZkError::BadPriceAccount) || is(ZkError::BadMark))
-        && rem.first().is_some_and(|ai| ai.key() == pyth::feed_account(0, &feed_id) && *ai.owner == pyth::RECEIVER)
+        && rem.first().is_some_and(|ai| ai.key() == pinned_feed_account(&feed_id) && *ai.owner == pyth::RECEIVER)
 }
 
 /// OC-04: bounds the move of an authority-posted mark. The first mark (`old_mark == 0`) is free (the caller has
@@ -1549,16 +1677,105 @@ mod tests {
         assert_eq!(zk_code(l.check(&m, a, slot, true).unwrap_err()), bad, "graduated market without its pool");
     }
 
-    /// The live devnet `ZkMarket` (`zk-devnet-deploy-v6`) is 8 + 385 bytes with no spare field; this release adds none.
+    /// `ZkMarket` is 8 + 385 bytes with no spare field.
     #[test]
     fn zk_market_layout_is_pinned_to_the_live_devnet_size() {
         assert_eq!(ZkMarket::INIT_SPACE, 385);
     }
 
-    /// Likewise `ZkAccount` (8 + 427): bytes after it are claimed by the sessions opener tail, so it must not grow.
+    /// `ZkAccount` is 8 + 443 bytes: the 427 of the first devnet program id, unmoved, then the proof version, the key fingerprint and 7
+    /// reserved bytes.
+    /// The sessions opener tail starts right after it (byte 451), so it must not grow again.
     #[test]
-    fn zk_account_layout_is_pinned_to_the_live_devnet_size() {
-        assert_eq!(ZkAccount::INIT_SPACE, 427);
+    fn zk_account_layout_is_pinned() {
+        assert_eq!(ZkAccount::INIT_SPACE, 443);
+        let mut a = zero_account();
+        a.market = Pubkey::new_from_array([1; 32]);
+        a.owner = Pubkey::new_from_array([2; 32]);
+        a.account_id = u64::from_le_bytes([3; 8]);
+        a.commitment = [4; 32];
+        a.memo = [5; 64];
+        a.tier_index = 6;
+        a.collateral = u64::from_le_bytes([7; 8]);
+        a.entry_q64 = u128::from_le_bytes([8; 16]);
+        a.status = Status::Done;
+        a.closed_ts = i64::from_le_bytes([9; 8]);
+        a.bump = 10;
+        a.proof_version = 11;
+        a.keys_fingerprint = [13; 8];
+        a._reserved = [12; 7];
+        let mut raw = Vec::new();
+        a.try_serialize(&mut raw).unwrap();
+        assert_eq!(raw.len(), 451);
+        let at = |from: usize, n: usize, v: u8| assert!(raw[from..from + n].iter().all(|b| *b == v), "bytes {from}..{}", from + n);
+        at(8, 32, 1);
+        at(40, 32, 2);
+        at(72, 8, 3);
+        at(80, 32, 4);
+        at(112, 64, 5);
+        at(176, 1, 6);
+        at(177, 8, 7);
+        at(257, 16, 8);
+        at(353, 1, Status::Done as u8);
+        at(426, 8, 9);
+        at(434, 1, 10);
+        at(435, 1, 11);
+        at(436, 8, 13);
+        at(444, 7, 12);
+    }
+
+    #[test]
+    fn outdated_when_the_version_or_the_keys_differ() {
+        let mut a = zero_account();
+        assert!(a.proof_outdated(), "a zeroed account is never current");
+        for (version, keys, outdated) in [
+            (PROOF_VERSION, KEYS_FINGERPRINT, false),
+            (PROOF_VERSION + 1, KEYS_FINGERPRINT, true),
+            (PROOF_VERSION, [0; 8], true),
+            (PROOF_VERSION + 1, [0; 8], true),
+        ] {
+            (a.proof_version, a.keys_fingerprint) = (version, keys);
+            assert_eq!((a.proof_outdated(), a.require_current_proof().is_err()), (outdated, outdated));
+        }
+        // Every byte of the fingerprint counts.
+        for i in 0..8 {
+            (a.proof_version, a.keys_fingerprint) = (PROOF_VERSION, KEYS_FINGERPRINT);
+            a.keys_fingerprint[i] ^= 1;
+            assert!(a.proof_outdated(), "byte {i}");
+        }
+    }
+
+    /// The layout the upgrade gate reads from a built program, and what new positions are stamped with.
+    #[test]
+    fn proof_marker_holds_the_version_and_the_fingerprint() {
+        use crate::proof::{current_proof, PROOF_MARKER, PROOF_MARKER_MAGIC};
+        assert_eq!(PROOF_MARKER[..24], PROOF_MARKER_MAGIC);
+        assert_eq!(PROOF_MARKER[24], PROOF_VERSION);
+        assert_eq!(PROOF_MARKER[25..], KEYS_FINGERPRINT);
+        assert_eq!(current_proof(), (PROOF_VERSION, KEYS_FINGERPRINT));
+    }
+
+    /// `PROOF_VERSION` belongs to the keys in vk.rs: the last entry of the append-only zk/spec/proof-versions.json names both. New keys
+    /// without a new version would leave open positions with proofs that cannot verify and nothing marking them.
+    #[test]
+    fn proof_version_is_the_recorded_one_for_these_keys() {
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../zk/spec/proof-versions.json");
+        let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let last = j.as_array().unwrap().last().unwrap();
+        assert_eq!(last["version"].as_u64().unwrap(), PROOF_VERSION as u64);
+        assert_ne!(PROOF_VERSION, 0);
+        let mut bytes: Vec<u8> = Vec::new();
+        for vk in [&crate::vk::OPEN_VK, &crate::vk::REFRESH_VK, &crate::vk::SETTLE_VK] {
+            bytes.extend(vk.alpha_g1);
+            bytes.extend(vk.beta_g2);
+            bytes.extend(vk.gamma_g2);
+            bytes.extend(vk.delta_g2);
+            vk.ic.iter().for_each(|p| bytes.extend(p));
+        }
+        let hash = anchor_lang::solana_program::hash::hash(&bytes).to_bytes();
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(last["sha256"].as_str().unwrap(), hex);
+        assert_eq!(hash[..8], KEYS_FINGERPRINT);
     }
 
     #[test]
@@ -1764,6 +1981,60 @@ mod tests {
         // The feed never moved: only the pinned account past the stale deadline proves it.
         assert_eq!(target_code(pyth_open_target(&upd(1_000, 999, 1), true, t, false)), Err(zk_err(ZkError::PriceNotNewer)));
         assert_eq!(target_code(pyth_open_target(&upd(1_000, 999, 1), true, t, true)), Ok(OpenTarget::Refund));
+    }
+
+    #[test]
+    fn sol_usd_pinned_feed_is_the_push_oracle_account() {
+        assert_eq!(SOL_USD_PINNED_FEED, pyth::feed_account(0, &pyth::SOL_USD_FEED_ID));
+        assert_eq!(pinned_feed_account(&pyth::SOL_USD_FEED_ID), SOL_USD_PINNED_FEED);
+        assert_eq!(pinned_feed_account(&FEED), pyth::feed_account(0, &FEED), "other feeds are derived");
+        // current_mark on a SOL/USD market takes that account and no other.
+        let mut m = market(PriceSource::Pyth(pyth::SOL_USD_FEED_ID));
+        m.max_mark_age_slots = 150;
+        let good = pyth_update(pyth::SOL_USD_FEED_ID, 100_000_000, -8, PUBLISHED, 2000);
+        let ok = with_pyth(SOL_USD_PINNED_FEED, pyth::RECEIVER, good.clone(), |rem| current_mark(&m, rem, 2010, PUBLISHED + 10));
+        assert_eq!(ok.unwrap().publish_ts, Some(PUBLISHED));
+        for key in [pyth::feed_account(1, &pyth::SOL_USD_FEED_ID), Pubkey::new_unique()] {
+            match with_pyth(key, pyth::RECEIVER, good.clone(), |rem| current_mark(&m, rem, 2010, PUBLISHED + 10)) {
+                Err(Error::AnchorError(a)) => assert_eq!(a.error_code_number, ERROR_CODE_OFFSET + ZkError::BadPriceAccount as u32),
+                other => panic!("expected BadPriceAccount, got {other:?}"),
+            }
+        }
+    }
+
+    /// The dead-source refund still needs the pinned account once the address is only worked out on that path.
+    #[test]
+    fn resolve_open_target_refunds_a_dead_source_only_from_the_pinned_account() {
+        for feed in [pyth::SOL_USD_FEED_ID, FEED] {
+            let mut m = market(PriceSource::Pyth(feed));
+            m.max_mark_age_slots = 150;
+            m.fill_delay_slots = 10;
+            m.open_window_slots = 300;
+            let mut a = ZkAccount::try_deserialize(&mut &{
+                let mut d = ZkAccount::DISCRIMINATOR.to_vec();
+                d.extend(vec![0u8; ZkAccount::INIT_SPACE]);
+                d
+            }[..])
+            .unwrap_or_else(|_| panic!("zeroed account"));
+            a.request_slot = 100;
+            a.closed_ts = PUBLISHED;
+            let deadline = 100 + 10 + 4 * 150;
+            // Published at the request's own second: not newer than the request.
+            let stale = pyth_update(feed, 100_000_000, -8, PUBLISHED, 90);
+            let at = |key: Pubkey, slot: u64| target_code(with_pyth(key, pyth::RECEIVER, stale.clone(), |rem| resolve_open_target(&m, &ext(), &a, rem, slot)));
+            let pinned = pinned_feed_account(&feed);
+            assert_eq!(at(pinned, deadline), Ok(OpenTarget::Refund), "pinned, past the deadline");
+            assert_eq!(at(pinned, deadline - 1), Err(zk_err(ZkError::PriceNotNewer)), "pinned, before the deadline");
+            assert_eq!(at(Pubkey::new_unique(), deadline), Err(zk_err(ZkError::PriceNotNewer)), "another account never proves it");
+            assert_eq!(at(pyth::feed_account(1, &feed), deadline + 1_000), Err(zk_err(ZkError::PriceNotNewer)), "nor another shard");
+            // The next update after the request fills from any account, before or after the deadline.
+            let mut next = pyth_update(feed, 100_000_000, -8, PUBLISHED + 1, 90);
+            next[101..109].copy_from_slice(&PUBLISHED.to_le_bytes());
+            for (key, slot) in [(Pubkey::new_unique(), 110), (pinned, deadline + 5)] {
+                let r = target_code(with_pyth(key, pyth::RECEIVER, next.clone(), |rem| resolve_open_target(&m, &ext(), &a, rem, slot)));
+                assert_eq!(r, Ok(OpenTarget::Price(1u128 << 64, PUBLISHED + 1)));
+            }
+        }
     }
 
     #[test]

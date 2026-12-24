@@ -161,3 +161,34 @@ test("the Hermes proxy service: hardened, never published, and the only new hold
   assert.ok(!/^PYTH_API_KEY=./m.test(read("deploy/zk-hermes.env.example")), "the example holds no key");
   assert.match(read(".gitignore"), /^deploy\/zk-hermes\.env$/m);
 });
+
+import { startLocalnet } from "../scripts/zk-localnet.mjs";
+
+test("the local validator tests refuse a validator without the BLS12-381 syscalls", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "val-"));
+  writeFileSync(join(dir, "solana-test-validator"), "#!/bin/sh\necho 'solana-test-validator 2.3.13 (src:x)'\n"); chmodSync(join(dir, "solana-test-validator"), 0o755);
+  const path = process.env.PATH;
+  process.env.PATH = `${dir}:${path}`;
+  try { await assert.rejects(startLocalnet(), /4\.3\.0 or later.*2\.3\.13/); } finally { process.env.PATH = path; }
+  assert.doesNotMatch(read("docs/zk-devnet.md"), /local 2\.3 validator can load/);
+});
+
+test("only asset paths fall back to the pilot builds, and a missing asset is not cached as immutable", () => {
+  const c = readFileSync(new URL("../../deploy/Caddyfile", import.meta.url), "utf8");
+  const assets = /handle \/assets\/\* \{[\s\S]*?\n\t\}/.exec(c)?.[0] ?? "";
+  assert.match(assets, /try_files \{path\} \/zk-pilot\{path\} \/zk-pilot-old\{path\}\n/);
+  assert.match(assets, /@built file \{path\} \/zk-pilot\{path\} \/zk-pilot-old\{path\}\n\t\theader @built Cache-Control "public, max-age=31536000, immutable"/);
+  assert.match(c, /try_files \{path\} \/index\.html/);
+});
+
+test("the runbooks: the local validator test runs against the new id before the deploy, which goes through the check", () => {
+  const read = (f) => readFileSync(new URL(`../../docs/${f}`, import.meta.url), "utf8");
+  const d = read("zk-bls12381-cutover.md");
+  const at = (s) => { const i = d.indexOf(s); assert.ok(i >= 0, s); return i; };
+  assert.ok(at("declare_id!") < at("ZK_LOCALNET_PROGRAM_ID=$ID npm run test:zk-int"));
+  assert.ok(at("ZK_LOCALNET_PROGRAM_ID=$ID npm run test:zk-int") < at("--program-id ~/zk-devnet/new-program.json"));
+  assert.match(d, /zk-cutover-check\.mjs [^\n]*--so \.\.\/target\/deploy\/ringside_zk_perps\.so --allow-new && cd \.\./);
+  for (const [cmd] of d.matchAll(/zk-market-admin\.mjs (block-opens|restore-tiers) --rpc[^`]*?\n```/g)) assert.match(cmd, /--yes/, cmd);
+  assert.match(read("zk-devnet.md"), /ZK_LOCALNET_PROGRAM_ID=\$ID npm run test:zk-int/);
+  assert.match(readFileSync(new URL("../scripts/zk-localnet.mjs", import.meta.url), "utf8"), /ZK_LOCALNET_PROGRAM_ID/);
+});

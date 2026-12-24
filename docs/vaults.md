@@ -1,6 +1,8 @@
 # Mandate vaults: design note (V PR0)
 
-Status: design for devnet, mock USDC only. Nothing here is on any cluster yet. Mainnet waits for the outside
+Status: design for devnet, mock USDC only. A build without the `devnet` feature refuses `create_vault`
+(`vault-tests` allows it for the native tests only and does not build for SBF without `devnet`). Nothing here is on
+any cluster yet. Mainnet waits for the outside
 audit and a legal view on pooled funds (decision 8).
 
 A mandate vault pools depositors' USDC behind one manager (a person or an AI agent). The manager trades
@@ -57,13 +59,27 @@ phase 4 (`MandateCheck`) the circuit can prove the side directly and the cap bec
 
 All seeds are byte strings followed by keys or little-endian integers.
 
+### `Config` — `["config"]`
+
+One per program, created once by `initialize_config`, which only the program's upgrade authority may call.
+
+| Field | Type | Notes |
+|---|---|---|
+| `authority` | Pubkey | may pause; handed over in two steps (`propose_authority`, `accept_authority`) |
+| `usdc_mint` | Pubkey | the one mint every vault holds: a six-decimal SPL Token mint (mock USDC). No setter |
+| `paused` | bool | while set, no new vault and no deposit. Withdrawals are never paused |
+| `bump`, `version` | u8 | |
+| `_reserved` | [u8; 64] | zeroed, for later fields |
+
+Token-2022 mints and the Token-2022 program are refused by the account types.
+
 ### `Vault` — `["vault", manager, vault_id u64]`
 
 | Field | Type | Notes |
 |---|---|---|
 | `manager` | Pubkey | the manager's root key (passkey keyring in the client) |
 | `vault_id` | u64 | lets one manager run several vaults |
-| `usdc_mint` | Pubkey | fixed at creation |
+| `usdc_mint` | Pubkey | the config's mint |
 | `usdc` | Pubkey | the vault's USDC token account, owned by the vault authority |
 | `mandate` | `Mandate` | below; fixed at creation, tighten only |
 | `fees` | `FeeTerms` | below; lower only |
@@ -79,6 +95,9 @@ All seeds are byte strings followed by keys or little-endian integers.
 | `status` | u8 | 0 Active, 1 Settling (opens stopped, waiting to be flat), 2 WindingDown (budget used: no more opens, ever) |
 | `created_ts` | i64 | |
 | `bump`, `authority_bump`, `usdc_bump` | u8 | |
+| `version` | u8 | layout version, 1 |
+| `deposits_closed` | bool | set by the manager: no deposit from anyone else (`set_deposits_closed`, reversible) |
+| `_reserved` | [u8; 127] | zeroed, for later fields |
 
 ### Vault authority — `["vault_auth", vault]`
 
@@ -129,7 +148,8 @@ Both can only go down (decision 5).
 | `hwm_per_share_q64` | u128 | own high-water mark for the performance fee |
 | `pending_deposit` | u64 | USDC queued for the next flat point (V PR5) |
 | `pending_withdraw_shares` | u64 | shares queued for the next flat point (V PR5) |
-| `bump` | u8 | |
+| `bump`, `version` | u8 | |
+| `_reserved` | [u8; 32] | zeroed, for later fields |
 
 ### `VaultPosition` — `["vpos", vault, zk_account]` (V PR3)
 
@@ -157,7 +177,10 @@ micro-USDC), so the first depositor cannot inflate the price for the next one:
     usdc_out   = shares * (assets + 1) / (total_shares + 1_000)          (rounds down)
 
 `assets` is the vault USDC balance at a flat point. A direct transfer into the vault USDC account raises the
-price for everyone already in, so it cannot be used against a later depositor.
+price for everyone already in. A higher price also makes a later deposit's rounding larger, so every deposit
+names the fewest shares it accepts (`min_shares`). The SDK quotes it from a fresh read (`depositFromChain`, 0.5%
+tolerance) and refuses a deposit that rounding would cut by more than the tolerance. A withdrawal takes no
+minimum amount.
 
 ## Money in and out
 
@@ -174,6 +197,12 @@ Two ways out:
 
 The floor exit pays out less than the exit is worth, so it never hurts the holders who stay.
 
+A withdrawal cannot name the vault's own USDC account as the destination.
+
+**Positions and other people's money.** A withdrawal needs a flat vault. Once positions exist (V PR3), a manager
+who keeps one open would hold depositors in, so positions must not be used with other people's money before the
+floor exit (V PR5) exists.
+
 ## Epochs (V PR5)
 
 1. Active: the manager opens and closes within the mandate until `epoch_start_ts + epoch_secs`.
@@ -182,6 +211,20 @@ The floor exit pays out less than the exit is worth, so it never hurts the holde
 3. Flat: `open_positions == 0`. Anyone calls `flip_epoch`: management fee for the elapsed time, performance
    fee per depositor above their own high-water mark, then queued withdrawals, then queued deposits, then the
    new epoch starts.
+
+**Rule for the depositor mark.** Each deposit blends the depositor's `hwm_per_share_q64` into the share-weighted
+average of the old mark (on the shares held) and the price (on the new shares); with no shares held the mark
+restarts at the price. The performance fee must be charged at the deposit price *before* the blend, which
+leaves price <= mark, and a blend happens at no other point. The
+order in `flip_epoch` above (fee, then withdrawals, then deposits) keeps to this, and so must instant deposits
+and any share transfer. PR5 carries the test `pr5_round_trip_cannot_lower_the_fee_owed` (a placeholder, ignored,
+in `tests/tests/vaults.rs`). A blend below the old mark also nets the old shares' loss against the new shares'
+gain, so the fee can be lower than per-lot accounting would charge; PR5 decides whether that is the policy.
+
+**How the blended mark affects fees.** A depositor has one mark for all their shares, not one per deposit. The
+fee on the old shares is charged before a top-up is blended in (the rule above). A top-up below the mark lowers it, so part of the old shares' loss is set against the new shares' gain: the depositor pays the same
+or less than with a mark per deposit. A depositor who leaves entirely starts a new mark on return, so the fee is
+due on every way out, the floor exit included. The deposit page says that the mark is blended.
 
 A manager who will not settle can hold the flat point back by up to the 30-day settle window. The floor exit
 stays open meanwhile, and the guardian (V PR10) can settle.
@@ -192,6 +235,14 @@ stays open meanwhile, and the guardian (V PR10) can settle.
 - While anyone else holds shares, the manager keeps at least 5% of `total_shares`
   (`MANAGER_STAKE_BPS = 500`). Withdrawals, floor exits and transfers that would break it are refused.
 - The stake can be withdrawn only at a flat point, and only below 5% once the manager is the only holder.
+- The minimum keeps applying, counted in shares: others can deposit only while the manager holds at least
+  `MIN_MANAGER_SHARES`, the shares that 100 USDC bought at the start. A donation cannot meet it and a trading loss
+  does not break it. It blocks deposits only, never an exit. A vault emptied to the last share keeps a little dust,
+  so buying the minimum again can cost more than 100 USDC.
+- The manager can close the vault to new deposits (`set_deposits_closed`). This does not release the 5% that the
+  manager must keep while others stay in; how a manager winds a vault down is still to be decided.
+- When the last share is withdrawn, the vault's peak price (`hwm_per_share_q64`) starts again at the price of the
+  next deposit. A vault that is winding down takes no deposit, so it is never revived.
 - Performance fees are paid only above each depositor's high-water mark (attack review).
 
 ## Disclosure (attack review)
@@ -204,14 +255,30 @@ stays open meanwhile, and the guardian (V PR10) can settle.
 
 ## Events
 
-`VaultCreated`, `Deposited`, `Withdrawn`, `MandateTightened`, `FeesLowered`, `VaultOpened`, `VaultClosed`,
+`PausedSet`, `AuthorityProposed`, `AuthorityAccepted`, `VaultCreated`, `Deposited`, `Withdrawn`, `MandateTightened`, `FeesLowered`, `DepositsClosedSet`, `VaultOpened`, `VaultClosed`,
 `PositionSynced`, `EpochFlipped`, `WindDownStarted`, `FloorExit`. The indexer's mandate report (V PR8) is built
 from these and from `ZkAccount` state alone.
 
-## Errors (first set)
+## Errors
 
 `BadMandate`, `BadFees`, `NotFlat`, `ZeroAmount`, `MathOverflow`, `Unauthorized`, `WrongMint`,
-`LoosensMandate`, `RaisesFee`, `StakeTooLow`, `ManagerStakeRule`, `WindingDown`, `InsufficientShares`.
+`LoosensMandate`, `RaisesFee`, `StakeTooLow`, `ManagerStakeRule`, `WindingDown`, `InsufficientShares`,
+`DustDeposit`, `NotEnabled`, `Paused`, `NotUpgradeAuthority`, `NotPendingAuthority`, `TooFewShares`,
+`DepositsClosed`, `PayoutToVault`. Codes are append-only.
+
+## Deploying (devnet)
+
+The program's id has one source, its `declare_id!`. `scripts/devnet.sh` copies it into the SDK, the IDL and
+`Anchor.toml` after `anchor keys sync` (`client/scripts/vaults-id.mjs`) and stops if they still differ; commit the
+result. The upgrade authority then creates the config once, `npx tsx scripts/init-vaults-config.ts <mint>` in
+`client/`: it checks the cluster, the deployed program, the authority and the mint (six-decimal SPL Token, no freeze
+authority), shows them and sends only after a "yes".
+
+## Before mainnet
+
+- Vault creation starts from an approved list of managers, not from anyone (the program has no list yet).
+- The pause key (the config authority) is a multisig.
+- The outside audit and the legal view above.
 
 ## PR order
 
@@ -236,3 +303,26 @@ Phases 2 to 5 (clients, keys, side check, research) are in the plan and are not 
   deposit while positions are open; loosening a rule or raising a fee; stranger acting as manager.
 - Invariants (`tests-invariants`): a floor exit never lowers what remaining holders get per share; shares
   never exceed what the USDC backs.
+
+## Client SDK (V PR6)
+
+`client/src/vaults/sdk.ts`: vault, authority, USDC and depositor addresses; instruction builders for `create_vault`, `deposit`,
+`withdraw`, `tighten_mandate`, `lower_fees`, `set_deposits_closed` and the config instructions (anchor discriminator plus borsh, no IDL file needed); `Config`, `Vault` and `Depositor`
+readers; the program's mandate, fee, tightening, share and stake-rule checks for previews; `depositFromChain` for the
+minimum shares; numbers that do not fit their field are refused; and the vault master secret, with
+position secrets made by the same Poseidon formula as a trader's own (the commitment salt is fresh per open). Still to come, after the outside audit: the vault authority as
+a position owner in `ringside_zk_perps` (needs V PR1 and V PR3), and wrapping the master secret to trader keys and the guardian
+(V PR9 and V PR10).
+
+## Reports and verify-vault (V PR8)
+
+`client/src/vaults/report.ts`: the vault program's events read from transaction logs (only lines emitted while the vault program
+is the innermost running program count, so another program can't forge one; the transaction's `meta.err` decides whether it
+took effect, and truncated logs are reported as unknown), a running per-vault ledger for the indexer (a vault is marked
+incomplete when a transaction naming it cannot be read), a mandate
+report with one plain line per rule, and the checks behind `verify-vault`. `node dist/vaults/verify-vault.js --rpc <url> --vault
+<address>` reads only public data and checks that the account is the vault program's, sits at the address its manager and id give,
+holds the mint the config names, keeps its USDC in its own account controlled by the vault authority, and that the mandate, fees and 5% stake rule hold. A frozen, delegated or closable USDC account, an unknown account
+version or more manager shares than shares in total are problems; a pause, a winding-down vault and closed deposits are
+printed, with the program id that was checked. Storing the
+ledger in the indexer's database and serving it to the vault page comes with V PR7.

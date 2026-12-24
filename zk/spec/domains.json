@@ -1,0 +1,9 @@
+[
+  { "name": "ringside/zk/possecret/v1", "arity": 3, "status": "used" },
+  { "name": "ringside/zk/commit/v1", "arity": 4, "status": "used" },
+  { "name": "ringside/zk/nullifier/v1", "arity": 2, "status": "reserved" },
+  { "name": "ringside/zk/approvedleaf/v1", "arity": 1, "status": "reserved" },
+  { "name": "ringside/zk/approvednode/v1", "arity": 2, "status": "reserved" },
+  { "name": "ringside/zk/exitleaf/v1", "arity": 4, "status": "reserved", "hash": "sha256" },
+  { "name": "ringside/zk/exitcommit/v1", "arity": 2, "status": "reserved", "hash": "sha256" }
+]

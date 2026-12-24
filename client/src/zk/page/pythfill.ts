@@ -3,17 +3,37 @@
  * (filltarget.ts), with Hermes reached through this site's /hermes proxy. The wallet pays; each transaction is simulated, checked
  * (pythcheck.ts) and only then signed; the two accounts the post creates are closed afterwards, also when something failed. No DOM here.
  */
-import { PublicKey, Transaction, TransactionInstruction, type Signer } from "@solana/web3.js";
+import { ComputeBudgetProgram, PublicKey, SystemProgram, Transaction, TransactionInstruction, type Signer } from "@solana/web3.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { parseAccumulatorUpdateData } from "@pythnetwork/price-service-sdk";
 import { pythTarget, pythUsableQ64, type HermesHistory } from "../filltarget.js";
 import { bindToBinary } from "../pythbind.js";
+import { PYTH_RECEIVER } from "../pythmark.js";
+import { ZK_FILL_CU_LIMITS } from "../program.js";
 import { checkPythClose, checkPythTransactions, PythFillStopped, WORMHOLE_ID, type PythPlan } from "./pythcheck.js";
 import { closeLive, CU_PRICE, forgetLeftover, rememberLeftover, submitChecked, type FillChain, type LeftoverStore } from "./pythleftovers.js";
 import { COPY } from "./copy.js";
 
 export { checkPythClose, checkPythTransactions, PythFillStopped, WORMHOLE_ID, type FillChain };
 
-const FILL_CU = 200_000;
+/**
+ * Compute limit of one of the fill's transactions, from what it holds. The receiver SDK's own figure for Wormhole's signature check does not
+ * depend on how many signatures the VAA carries, and each one costs a secp256k1 recovery (25,000 units), so the limit is set here: that per
+ * signature of this VAA, room for the check itself, for the small Wormhole steps and for the receiver's post, and the measured fill.
+ */
+const SIGNATURE_CU = 25_000, VERIFY_BASE_CU = 40_000, POST_CU = 60_000, SMALL_STEP_CU = 5_000;
+const VERIFY_DISC = Buffer.from(sha256(new TextEncoder().encode("global:verify_encoded_vaa_v1")).subarray(0, 8));
+function cuLimit(tx: Transaction, signatures: number, fillCu: number, zkProgramId: PublicKey): number {
+  let units = 0;
+  for (const ix of tx.instructions) {
+    if (ix.programId.equals(zkProgramId)) units += fillCu;
+    else if (ix.programId.equals(PYTH_RECEIVER)) units += POST_CU;
+    else if (ix.programId.equals(WORMHOLE_ID) && Buffer.from(ix.data).subarray(0, 8).equals(VERIFY_DISC)) units += VERIFY_BASE_CU + SIGNATURE_CU * signatures;
+    else if (ix.programId.equals(WORMHOLE_ID) || ix.programId.equals(SystemProgram.programId)) units += SMALL_STEP_CU;
+  }
+  return Math.min(units + SMALL_STEP_CU, 1_400_000);
+}
+const isCuLimit = (ix: TransactionInstruction): boolean => ix.programId.equals(ComputeBudgetProgram.programId) && ix.data[0] === 2;
 
 /** Hermes' price history through the proxy at `base` (e.g. `https://site/hermes`). The reply is bound to its signed binary, as the keeper's is. */
 export function proxyHermes(base: string, fetchFn: typeof fetch = (...a) => fetch(...a)): HermesHistory {
@@ -53,6 +73,8 @@ export interface PythSelfFill {
   /** The fill instruction reading the posted price account. */
   consumer(priceUpdate: PublicKey): Promise<TransactionInstruction>;
   sleep?: (ms: number) => Promise<void>;
+  /** Throws once the wallet is no longer the one this fill is for: asked before every prompt and again before every send. */
+  still?: () => void;
   /** Where the temporary accounts are noted until they are closed (pythleftovers.ts). */
   store?: LeftoverStore;
 }
@@ -72,12 +94,13 @@ export async function pythSelfFill(o: PythSelfFill): Promise<{ closed: boolean }
 
   const builder = o.receiver.newTransactionBuilder({ closeUpdateAccounts: false });
   await builder.addPostPriceUpdates([t.update.binary]);
+  const fillCu = ZK_FILL_CU_LIMITS[o.kind === "open" ? "fillOpen" : "fillClose"];
   let priceUpdate: PublicKey | null = null, fill: TransactionInstruction | null = null;
   await builder.addPriceConsumerInstructions(async (account) => {
     priceUpdate = account(`0x${o.feedHex.replace(/^0x/, "")}`);
     const ix = await o.consumer(priceUpdate);
     fill = new TransactionInstruction({ programId: ix.programId, keys: ix.keys.map((k) => ({ ...k })), data: Buffer.from(ix.data) });
-    return [{ instruction: ix, signers: [], computeUnits: FILL_CU }];
+    return [{ instruction: ix, signers: [], computeUnits: fillCu }];
   });
   const built = builder.buildLegacyTransactions({ computeUnitPriceMicroLamports: CU_PRICE, tightComputeBudget: true });
   const fresh = built.flatMap((b) => b.signers).map((s) => s.publicKey);
@@ -87,7 +110,12 @@ export async function pythSelfFill(o: PythSelfFill): Promise<{ closed: boolean }
     wallet: o.wallet, encodedVaa, priceUpdate: priceUpdate!, vaa: acc.vaa, message: acc.updates[0].message, proof: acc.updates[0].proof,
     fill: fill!, kind: o.kind, zkProgramId: o.zkProgramId,
   };
-  for (const b of built) { b.tx.feePayer = o.wallet; b.tx.recentBlockhash = "11111111111111111111111111111111"; }
+  const signatures = acc.vaa[5]; // the VAA header: version, guardian set index, signature count
+  for (const b of built) {
+    b.tx.instructions = b.tx.instructions.map((ix) => (isCuLimit(ix) ? ComputeBudgetProgram.setComputeUnitLimit({ units: cuLimit(b.tx, signatures, fillCu, o.zkProgramId) }) : ix));
+    b.tx.feePayer = o.wallet;
+    b.tx.recentBlockhash = "11111111111111111111111111111111";
+  }
   checkPythTransactions(built.map((b) => b.tx), plan); // all of it, before the first wallet prompt
 
   const left = { wallet: o.wallet.toBase58(), encodedVaa: encodedVaa.toBase58(), priceUpdate: priceUpdate!.toBase58(), at: Date.now() };
