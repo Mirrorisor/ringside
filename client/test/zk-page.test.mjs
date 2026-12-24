@@ -1012,6 +1012,25 @@ test("no fill offer on a Pyth market, for a request in the stuck range, or after
   assert.deepEqual(SELF_FILL_FINAL_ERRORS, ["MarkHistoryWrapped", "NotFillTarget", "WrongStatus"]);
 });
 
+test("a final answer to 'Fill it now' applies to that use of the account address only", () => {
+  const at = (s, createdSlot) => reduce(s, { type: "scanned", entries: [{ chain: chain({ status: "pendingOpen", requestSlot: 1_000n, createdSlot }), memo: memo() }] });
+  const s = reduce(at(pendingAt(1_032), 1_000n), { type: "self-fill-final", account: "AcctA" });
+  assert.deepEqual(selfFillTargets(s), []);
+  assert.deepEqual(selfFillTargets(at(s, 1_000n)), []);
+  assert.equal(selfFillTargets(at(s, 1_001n)).length, 1, "created in another slot: another account");
+});
+
+test("what the page remembers per account is kept per creation slot", () => {
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  assert.match(main, /createdSlot: big\(a\.createdSlot\)/, "the scan reads it");
+  assert.match(main, /openings\.set\(ck, /);
+  assert.match(main, /const ck = `\$\{tag\}[^`]*\$\{life\}`;/);
+  assert.match(main, /refundChecks\.get\(chain\.account, refundProbe\(marketId, publicKey\), chain\.createdSlot\)/);
+  assert.match(main, /lateOpenFromHistory\(chainSetup\(\)\.connection, publicKey, chain\.createdSlot\)/);
+  assert.match(main, /tried\.set\(lifeKey\(pos\.chain\), /);
+  assert.match(main, /tried\.get\(lifeKey\(p\.chain\)\)/);
+});
+
 test("the page never fills on its own: only the button does, after a simulation, while busy", () => {
   const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
   const poll = main.slice(main.indexOf("async function poll"), main.indexOf("\n}\n", main.indexOf("async function poll")));

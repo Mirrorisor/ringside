@@ -30,7 +30,7 @@ import { endpointGuard, fallbackMarkets, listUpdate, loadMarketsInfo, marketOwne
 import { pageMark, pagePriceSource, priceAccounts, priceRemaining, closePriceAccess, type PageMark, type PagePriceSource } from "../../src/zk/page/price";
 import { programIds } from "../../src/programids";
 import { lateOpenFromHistory, forgetLateOpen } from "../../src/zk/page/lateopen";
-import { isLateOpen } from "../../src/zk/page/state";
+import { isLateOpen, lifeKey } from "../../src/zk/page/state";
 // The faucet client (and the claim message from src/zk/faucet.ts) is imported here, in the pilot entry only: the paper-only app never loads this file.
 import { createFaucetClient, FaucetClientError, resolveFaucetBase } from "../../src/zk/page/faucet";
 import { openGate, OPEN_GATE_COPY } from "../../src/zk/page/opengate";
@@ -285,7 +285,7 @@ const toChain = (pk: PublicKey, a: any): ChainAccount => ({
   entryQ64: big(a.entryQ64), lo: big(a.lo), hi: big(a.hi), rangeExpiry: Number(a.rangeExpiry), outOfRangeSince: big(a.outOfRangeSince), graceSlots: big(a.graceSlots),
   closeMarkQ64: big(a.closeMarkQ64), closedTs: Number(a.closedTs), closeFee: big(a.closeFee), fundingSnapshot: big(a.fundingSnapshot), closeIndex: big(a.closeIndex),
   maxPayoutMult: a.maxPayoutMult, forfeitPenaltyBps: a.forfeitPenaltyBps, claimWindowSecs: Number(a.claimWindowSecs), settleWindowSecs: Number(a.settleWindowSecs),
-  requestSlot: big(a.requestSlot), rangeLifetimeSecs: Number(a.rangeLifetimeSecs), seq: big(a.seq),
+  requestSlot: big(a.requestSlot), createdSlot: big(a.createdSlot), rangeLifetimeSecs: Number(a.rangeLifetimeSecs), seq: big(a.seq),
 });
 const marketKey = (id: number = state.marketId) => marketPda(programId!, id);
 // /zk/markets entries whose address is not this program's market PDA for their id are dropped. One guard for the page's whole life, so its
@@ -315,9 +315,9 @@ const priced = <T extends { mark: PageMark }>(m: T): T => { if (!m.mark.ok) thro
 
 const unlistedMarkets = new Map<string, number | null>(); // market address -> verified id (null: not a market of this program)
 const unlistedFailed = new Map<string, number>(); // market address -> when its last read failed (ms); not asked again for 60 s
-const openings = new Map<string, Opening>(); // "set:account" -> what its commitment matches under that key set (checked once each)
-const forgetOpening = (account: string) => { for (const k of [...openings.keys()]) if (k.endsWith(`:${account}`)) openings.delete(k); };
-const refundChecks = newRefundChecks(); // account -> the program's answer about a refund
+const openings = new Map<string, Opening>(); // "set:account:createdSlot" -> what its commitment matches under that key set (checked once each)
+const forgetOpening = (account: string) => { for (const k of [...openings.keys()]) if (k.includes(`:${account}:`)) openings.delete(k); };
+const refundChecks = newRefundChecks(); // account and createdSlot -> the program's answer about a refund
 /** Recover this wallet's positions from the chain alone: every account the wallet owns in this program (one scan, all markets), memo opened with the memo key. */
 async function scan(): Promise<{ entries: ScanEntry[]; sessionsUnread: boolean }> {
   const { program: p } = chainSetup();
@@ -345,23 +345,23 @@ async function scan(): Promise<{ entries: ScanEntry[]; sessionsUnread: boolean }
     // account's OpenResolved event tells them apart (looked up once per account).
     if (chain.status !== "pendingClose") forgetLateOpen(publicKey);
     if (chain.status === "pendingClose" && isLateOpen(chain, null)) {
-      const late = await lateOpenFromHistory(chainSetup().connection, publicKey);
+      const late = await lateOpenFromHistory(chainSetup().connection, publicKey, chain.createdSlot);
       if (late !== null) chain.lateOpenEvent = late;
     }
     // Its proof version or keys differ from this page's IDL: the page makes no proof for it, and the program is asked whether it is outdated
     // (the IDL may be the stale one). Sorted out before the memo, which neither a refund nor a close needs.
     if (proofOutdated(account, proofOfIdl(p.idl))) {
-      const refundCheck = chain.status === "done" ? "unknown" : await refundChecks.get(chain.account, refundProbe(marketId, publicKey));
+      const refundCheck = chain.status === "done" ? "unknown" : await refundChecks.get(chain.account, refundProbe(marketId, publicKey), chain.createdSlot);
       out.push({ chain, memo: null, outdated: true, refundCheck, marketId });
       continue;
     }
-    const k = publicKey.toBase58();
+    const k = publicKey.toBase58(), life = chain.createdSlot;
     const bytes = Uint8Array.from(account.memo);
     let preUpgrade = false;
     // The first key set whose memo key opens the memo and whose keys made the on-chain commitment; a memo that decrypts but
     // matches neither commitment is not a position these keys made.
     const among = (sets: typeof keySets, tag: string) => findKeySet(sets, publicKey, bytes, async (ks, memo) => {
-      const ck = `${tag}${sets.findIndex((x) => x.keys === ks)}:${k}`;
+      const ck = `${tag}${sets.findIndex((x) => x.keys === ks)}:${k}:${life}`;
       if (!openings.has(ck)) openings.set(ck, await classifyOpening(ks, publicKey, memo, bytes, Uint8Array.from(account.commitment)));
       const o = openings.get(ck)!;
       preUpgrade = o === "preUpgrade";
@@ -483,11 +483,11 @@ async function doOpen() {
 }
 const COPY_PROVING = COPY.proving;
 
-const tried = new Map<string, number>(); // account -> last auto-refresh attempt (ms), so a failing refresh does not spin
+const tried = new Map<string, number>(); // account and createdSlot -> last auto-refresh attempt (ms), so a failing refresh does not spin
 async function doRefresh(account: string, manual: boolean) {
   const pos = state.positions.find((p) => p.account === account);
   if (!pos) return;
-  if (!manual) tried.set(account, Date.now());
+  if (!manual) tried.set(lifeKey(pos.chain), Date.now());
   await run("Refreshing your range", async () => {
     const job = prover.session();
     const { program: p } = chainSetup();
@@ -519,7 +519,7 @@ function autoRefresh() {
   if (state.busy || !keys) return;
   for (const p of state.positions) {
     if (!positionView(state, p).refreshDue) continue;
-    if (Date.now() - (tried.get(p.account) ?? 0) < RETRY_AFTER_MS) continue;
+    if (Date.now() - (tried.get(lifeKey(p.chain)) ?? 0) < RETRY_AFTER_MS) continue;
     void doRefresh(p.account, false);
     return;
   }

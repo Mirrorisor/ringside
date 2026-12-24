@@ -224,6 +224,15 @@ test("the check is asked once per account, and again after a while only if it di
   assert.equal(calls, 5);
 });
 
+test("an answer kept for an account address is not used for a later account at it", async () => {
+  let calls = 0, answer = "confirmed";
+  const checks = outdatedMod.refundChecks({ check: async () => { calls++; return answer; } });
+  assert.equal(await checks.get("A", {}, 5n), "confirmed");
+  answer = "current";
+  assert.deepEqual([await checks.get("A", {}, 5n), calls], ["confirmed", 1]);
+  assert.deepEqual([await checks.get("A", {}, 9n), calls], ["current", 2]);
+});
+
 test("an unconfirmed position offers no refund, only the close that needs no proof", () => {
   for (const check of ["current", "unknown", "noSol"]) {
     const s = ready([old({}, null, check)]);

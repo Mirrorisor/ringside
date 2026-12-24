@@ -72,15 +72,16 @@ export async function refundOutdatedPosition(r: OutdatedRefund): Promise<void> {
   await r.send(b.ixs);
 }
 
-/** The answers, one per account: a confirmation is kept, anything else is asked again after `retryMs`. */
+/** The answers, one per account and creation slot: a confirmation is kept, anything else is asked again after `retryMs`. */
 export function refundChecks({ retryMs = 60_000, now = Date.now, check = checkRefund }: { retryMs?: number; now?: () => number; check?: typeof checkRefund } = {}) {
-  const seen = new Map<string, { at: number; result: RefundCheck }>();
+  const seen = new Map<string, { at: number; result: RefundCheck; life?: bigint }>();
   return {
-    async get(account: string, probe: Omit<OutdatedRefund, "send">): Promise<RefundCheck> {
-      const hit = seen.get(account);
+    async get(account: string, probe: Omit<OutdatedRefund, "send">, life?: bigint): Promise<RefundCheck> {
+      const kept = seen.get(account);
+      const hit = kept && kept.life === life ? kept : undefined;
       if (hit && (hit.result === "confirmed" || now() - hit.at < retryMs)) return hit.result;
       const result = await check(probe);
-      seen.set(account, { at: now(), result });
+      seen.set(account, { at: now(), result, life });
       return result;
     },
     forget: (account: string) => void seen.delete(account),

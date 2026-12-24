@@ -23,8 +23,8 @@ export function openOutcomeInLogs(logs: readonly string[] | null | undefined, ac
   return null;
 }
 
-/** Answers already found, by account: the outcome of a pending open never changes afterwards. */
-const known = new Map<string, boolean>();
+/** Answers already found, by account, each with the creation slot it was asked for: the outcome of a pending open never changes afterwards. */
+const known = new Map<string, { life: bigint | undefined; late: boolean }>();
 
 /** Drops the cached answer for an account that is not a pending close any more: a later close request on it (after a revert to Open) is an ordinary one. */
 export function forgetLateOpen(account: PublicKey): void { known.delete(account.toBase58()); }
@@ -33,18 +33,20 @@ export function forgetLateOpen(account: PublicKey): void { known.delete(account.
  * Whether the account was opened by the late path, from its OpenResolved event; null when the history does not show it (pruned, or the
  * lookup failed). Looks through the account's signatures, newest first, at most a few pages.
  */
-export async function lateOpenFromHistory(conn: Connection, account: PublicKey, maxSignatures = 40): Promise<boolean | null> {
+export async function lateOpenFromHistory(conn: Connection, account: PublicKey, createdSlot?: bigint, maxSignatures = 40): Promise<boolean | null> {
   const key = account.toBase58();
   const hit = known.get(key);
-  if (hit !== undefined) return hit;
+  if (hit !== undefined && hit.life === createdSlot) return hit.late;
   try {
     const sigs = await conn.getSignaturesForAddress(account, { limit: maxSignatures }, "confirmed");
     for (const s of sigs) {
+      // Newest first: from here on the transactions are older than this account.
+      if (createdSlot !== undefined && BigInt(s.slot) < createdSlot) break;
       if (s.err) continue;
       const tx = await conn.getTransaction(s.signature, { commitment: "confirmed", maxSupportedTransactionVersion: 1 });
       const outcome = openOutcomeInLogs(tx?.meta?.logMessages, account);
       if (outcome === "late" || outcome === "open") {
-        known.set(key, outcome === "late");
+        known.set(key, { life: createdSlot, late: outcome === "late" });
         return outcome === "late";
       }
     }

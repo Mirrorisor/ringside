@@ -8,6 +8,9 @@ import type { RefundCheck } from "./outdated.js";
 export type Status = "pendingOpen" | "open" | "pendingClose" | "closed" | "forfeited" | "done";
 export const SLOT_SECS = 0.4;
 
+/** The key for anything the page remembers about one account: its address and the slot it was created in. */
+export const lifeKey = (c: { account: string; createdSlot?: bigint }): string => `${c.account}:${c.createdSlot ?? ""}`;
+
 /** The on-chain ZkAccount fields the page uses (bigint for u64/u128, number for unix seconds). */
 export interface ChainAccount {
   account: string;
@@ -33,6 +36,8 @@ export interface ChainAccount {
   settleWindowSecs: number;
   /** The request's slot (open or close request; a late open sets it to the fill's slot). */
   requestSlot?: bigint;
+  /** The slot the account was created in: an address used again after a close is another account. */
+  createdSlot?: bigint;
   /** The range lifetime the position opened under (0 before its fill). */
   rangeLifetimeSecs?: number;
   /** Refresh proofs accepted so far plus one (1 from the open; a late open is never refreshed). */
@@ -352,7 +357,10 @@ export function reduce(s: State, e: Event): State {
     case "idle": return { ...s, busy: null };
     case "error": return { ...s, busy: null, error: e.message };
     case "claims": return { ...s, claims: e.claims };
-    case "self-fill-final": return { ...s, selfFillFinal: [...new Set([...(s.selfFillFinal ?? []), e.account])] };
+    case "self-fill-final": {
+      const p = s.positions.find((x) => x.account === e.account);
+      return p ? { ...s, selfFillFinal: [...new Set([...(s.selfFillFinal ?? []), lifeKey(p.chain)])] } : s;
+    }
     case "disconnect": return { ...initialState({ ok: true, markets: s.markets }), marketId: s.marketId, views: s.views, form: s.form, market: s.market, slot: s.slot, now: s.now };
   }
 }
@@ -555,7 +563,7 @@ export function selfFillDue(c: ChainAccount, view: Pick<MarketView, "fillDelaySl
 export function selfFillOffer(s: State, p: { account: string; marketId: number; chain: ChainAccount }): boolean {
   const view = s.views[p.marketId] ?? (p.marketId === s.marketId ? s.market : null);
   if (!view || view.priceKind !== "authority" || !selfFillDue(p.chain, view, s.slot)) return false;
-  if ((s.selfFillFinal ?? []).includes(p.account)) return false;
+  if ((s.selfFillFinal ?? []).includes(lifeKey(p.chain))) return false;
   if (view.openWindowSlots === undefined || p.chain.requestSlot === undefined) return false;
   const end = p.chain.requestSlot + BigInt(view.fillDelaySlots ?? 0) + BigInt(view.openWindowSlots);
   return s.slot <= end + STUCK_OPEN_SLOTS;
