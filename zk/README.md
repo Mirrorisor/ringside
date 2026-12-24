@@ -261,16 +261,23 @@ so any change to those requires regenerating them.
 
 An owner can let one other wallet, for example a keeper, keep a position's range fresh while the owner is offline:
 
-- `set_refresher(refresher)` (owner signs) creates `["zkrefresher", account]` holding the delegate and the position's commitment.
+- `set_refresher(refresher, account_created_slot)` (owner signs) creates `["zkrefresher", account]` holding the delegate, the
+  position's commitment and the account's `created_slot`, then 32 reserved bytes (177 bytes in all).
 - `refresh_delegated(lo, hi, i_proof, proof)` (delegate signs) runs exactly what `refresh` runs. The proof still binds the
   owner, account, `seq` and terms, so it is the same proof the owner would send.
-- `clear_refresher()` (owner signs) closes the entry and returns its rent, also after the position is closed.
+- `clear_refresher(account_created_slot)` (owner signs) closes the entry and returns its rent, also after the position is
+  closed. The value is checked against the entry's own.
 
 The delegate can only move the range: it cannot request a close, settle, or move money. To make refresh proofs it
 needs the position's opening (`posSecret`, side, size, salt), which the owner hands over off chain; that tells the
-delegate the side and size. A new position later opened at the same address does not inherit an old delegate:
-the entry is pinned to the commitment it was set for, and every open has a fresh salt, so a new one differs even
-with the same side and size.
+delegate the side and size. An entry applies to the position it was set for: `refresh_delegated` requires its
+commitment and its `created_slot` to be the account's.
+
+## Instructions that name the account
+
+`request_close`, `request_close_session`, `close_account`, `set_refresher` and `clear_refresher` carry no proof. Each takes
+`account_created_slot`, the `created_slot` of the account the signer read, and applies to that account only
+(`AccountStale` otherwise). `request_close_session` takes it beside `session_created_slot`.
 
 ## Session keys
 
@@ -304,8 +311,7 @@ such a client needs.
   returns the rest of the float to a token account the owner owns, and all rent to the owner. When the session key signs,
   that account must be the owner's associated token account.
 - Every session instruction except `create_session` also names `session_created_slot`, the slot its
-  session was created in, so a request signed before a session was revoked and re-created at the same address cannot land
-  on the new one.
+  session was created in, and applies to that session only.
 - Which session opened a position is kept in the account: `opener_session` (the session PDA, bytes 444 to 476) and
   `opener_created_slot` (that session's `created_slot`, 476 to 484). Both are zero on a position the owner opened.
 - Every `ZkAccount` is 563 bytes. `created_slot` (bytes 484 to 492) is the slot the account was created in: the open

@@ -47,7 +47,8 @@ All checked in `programs/ringside_zk_perps/src/lib.rs` and `state.rs` at `09fb43
 - The proof's public inputs are `commitment, C, E, Isnap, Inow, Fmax, lo, hi, maint_bps, account, owner, seq, params_version`. Every one
   except `lo, hi, Inow` is read from chain, and `seq` is incremented after each refresh. Nothing binds the time or the mark, so a proof
   made today lands next week if its range fits the mark then.
-- `refresh_delegated` requires `has_one = refresher` and `entry.commitment == account.commitment`. `clear_refresher` closes the entry and
+- `refresh_delegated` requires `has_one = refresher` and `entry.commitment == account.commitment` and
+  `entry.account_created_slot == account.created_slot`. `clear_refresher` closes the entry and
   returns the rent.
 - `set_params` cannot raise `max_rate_per_hour` while positions are open, but it can lower it. Lowering it changes `Fmax`, so every
   ladder proof stops verifying.
@@ -251,7 +252,7 @@ Checks on upload, in this order, cheapest first, so junk never costs a proof ver
 5. On chain, read before the upload takes a place in the proof queue (4 reads at once, 32 waiting, 2 per client address; a read that
    takes over 10 s is `503 chain`): the account exists, is `Open`, its owner and market match the header, it was opened under the proofs the program accepts
    (otherwise `outdated`, before any proof is checked or any credit spent), and its commitment and `params_version` match.
-6. The `ZkRefresher` entry for the account exists, names this watchtower and holds the same commitment.
+6. The `ZkRefresher` entry for the account exists, names this watchtower and holds the same commitment and creation slot.
 7. `widthBps` is one of the account's `range_widths_bps`.
 8. The row for the account's seq is in the ladder: `firstSeq <= account.seq < firstSeq + depth`. A ladder built before the owner's
    own last refresh is still taken with the rows it has left; one that starts at a seq the account has not reached is refused.

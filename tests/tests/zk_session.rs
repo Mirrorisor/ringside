@@ -1635,7 +1635,7 @@ async fn disable_names_the_slot_the_session_was_created_in() {
     let ix = disable_ix(o.pubkey(), o.pubkey(), key.pubkey(), first);
     env.send(&[ix], &[&o]).await.unwrap();
     assert_eq!(session(&mut env, &key).await.unwrap().expiry_slot, 0);
-    // A disable naming the first grant does not apply to the second one at the same address.
+    // A disable names one grant: here the second one at the same address has its own creation slot.
     env.warp(1).await;
     let ix = revoke_now(&mut env, o.pubkey(), o.pubkey(), key.pubkey(), None).await;
     env.send(&[ix], &[&o]).await.unwrap();

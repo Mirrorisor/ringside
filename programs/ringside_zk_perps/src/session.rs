@@ -16,9 +16,8 @@
 //!
 //! Opening, refreshing, asking to close and settling all need a market of the float's mint.
 //!
-//! Every instruction that acts on a session, except `create_session`, names the slot the session was created in, so
-//! a request signed (for example with a durable nonce) before the session was revoked and re-created cannot land
-//! afterwards.
+//! Every instruction that acts on a session, except `create_session`, names the slot the session was created in, and
+//! applies to that session only.
 //!
 //! Every position it opens belongs to the owner (`account.owner == session.owner`), so fills, refunds,
 //! forfeits and settlements behave exactly as for a position the owner opened, and refunds go to the owner.

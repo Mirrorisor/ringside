@@ -64,9 +64,9 @@ async fn request_close_names_the_account_it_is_for() {
     assert_eq!(env.account(1).await.status, Status::PendingClose);
 }
 
-/// A close request or a close of the account made for one use of an address does not apply to the next one.
+/// A close request and a close of the account each name one use of an address: the next use has its own creation slot.
 #[tokio::test]
-async fn what_names_an_earlier_account_does_not_apply_to_a_later_one() {
+async fn each_use_of_an_address_is_named_by_its_own_slot() {
     let mut env = setup().await;
     env.open_for_refresh().await;
     let o = env.owner.insecure_clone();
