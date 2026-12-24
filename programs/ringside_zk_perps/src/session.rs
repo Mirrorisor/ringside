@@ -14,6 +14,8 @@
 //! - ask to close positions this session opened (`request_close_session`). A close request needs no proof, so
 //!   `manage_all` does not extend to it.
 //!
+//! Opening, refreshing, asking to close and settling all need a market of the float's mint.
+//!
 //! Every instruction that acts on a session, except `disable_session`, names the slot the session was created in, so
 //! a request signed (for example with a durable nonce) before the session was revoked and re-created cannot land
 //! afterwards.
@@ -63,7 +65,7 @@ pub struct ZkSession {
     pub float_bump: u8,
     pub owner: Pubkey,
     pub session_key: Pubkey,
-    /// The float's mint; only markets of this mint can be opened on.
+    /// The float's mint; the session acts only on markets of this mint.
     pub mint: Pubkey,
     /// The slot `create_session` ran in; session instructions must name it (see the module docs).
     pub created_slot: u64,

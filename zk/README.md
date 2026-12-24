@@ -293,7 +293,7 @@ such a client needs.
   like `request_open`, and both call one shared body, so the pause, the funding-limit check and the reserve top-up apply.
 - `refresh_session`, `request_close_session` and `settle_session` (session key signs) run exactly what `refresh`,
   `request_close` and `settle` run, on the owner's positions that this session opened, inside its listed markets and
-  tier cap. `manage_all` (off unless the owner sets it) extends refresh and settle to the owner's other positions in the
+  tier cap, on a market of the float's mint (`SessionWrongMint`). `manage_all` (off unless the owner sets it) extends refresh and settle to the owner's other positions in the
   same markets and tiers; both need a proof that only someone holding the position's opening can make. It never extends
   `request_close_session`, which needs no proof. A settlement pays only into the owner's associated token account, and the
   proof binds that account. `request_close_session` takes the market's price account as a remaining account, as

@@ -593,6 +593,36 @@ async fn a_session_of_another_mint_cannot_open() {
     assert_eq!(custom_err(open(&mut env, &key, 1, TIER).await.unwrap_err()), code(ZkError::SessionWrongMint));
 }
 
+// ---- the session's mint ----
+
+/// Rewrites the mint the stored session of `key` names.
+async fn set_session_mint(env: &mut Env, key: &Keypair, mint: Pubkey) {
+    let at = session_key_of(&env.owner.pubkey(), &key.pubkey());
+    let mut acc = env.ctx.banks_client.get_account(at).await.unwrap().unwrap();
+    acc.data[75..107].copy_from_slice(mint.as_ref());
+    env.ctx.set_account(&at, &acc.into());
+}
+
+#[tokio::test]
+async fn a_session_acts_only_on_markets_of_its_mint() {
+    let mut env = setup().await;
+    let key = session_open_filled(&mut env).await;
+    let o = env.owner.pubkey();
+    set_session_mint(&mut env, &key, Pubkey::new_unique()).await;
+    env.advance_clock(600).await;
+    env.set_mark(TEST_MARK_Q64).await;
+    assert_eq!(custom_err(refresh(&mut env, &key).await.unwrap_err()), code(ZkError::SessionWrongMint));
+    assert_eq!(custom_err(request_close(&mut env, &key, o).await.unwrap_err()), code(ZkError::SessionWrongMint));
+    assert_eq!((env.account(1).await.status, env.account(1).await.seq), (Status::Open, 1));
+
+    let mut env = setup().await;
+    let key = closed_by_session(&mut env).await;
+    let dest = env.owner_usdc;
+    set_session_mint(&mut env, &key, Pubkey::new_unique()).await;
+    assert_eq!(custom_err(settle(&mut env, &key, dest).await.unwrap_err()), code(ZkError::SessionWrongMint));
+    assert_eq!(env.account(1).await.status, Status::Closed);
+}
+
 // ---- attack: a leaked session key ----
 
 #[tokio::test]

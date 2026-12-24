@@ -1106,7 +1106,7 @@ pub mod ringside_zk_perps {
         proof: ZkProof,
         session_created_slot: u64,
     ) -> Result<()> {
-        check_session_action(&ctx.accounts.session, &ctx.accounts.account, session_created_slot)?;
+        check_session_action(&ctx.accounts.session, &ctx.accounts.market, &ctx.accounts.account, session_created_slot)?;
         let key = ctx.accounts.account.key();
         do_refresh(&mut ctx.accounts.market, &mut ctx.accounts.account, key, ctx.remaining_accounts, lo, hi, i_proof, &proof)
     }
@@ -1115,7 +1115,7 @@ pub mod ringside_zk_perps {
     /// `request_close`'s own body, so pass the market's price account the same way: the request updates the out-of-range clock, and on a
     /// launch market a stale anchor fails with `StaleAnchor`.
     pub fn request_close_session(ctx: Context<SessionPosition>, session_created_slot: u64) -> Result<()> {
-        check_session_action(&ctx.accounts.session, &ctx.accounts.account, session_created_slot)?;
+        check_session_action(&ctx.accounts.session, &ctx.accounts.market, &ctx.accounts.account, session_created_slot)?;
         // A close request needs no proof, so the key alone could make it: only for what this session opened, `manage_all` or not.
         let opener = read_opener(&ctx.accounts.account.to_account_info().try_borrow_data()?);
         ctx.accounts.session.check_opener(&ctx.accounts.session.key(), opener)?;
@@ -1125,7 +1125,7 @@ pub mod ringside_zk_perps {
     /// The session key only, while the session lasts: `settle` for a position of the owner's that the session may manage. `dest` must
     /// be the owner's associated token account for the market's mint, and the proof binds the owner and `dest` as for `settle`.
     pub fn settle_session(ctx: Context<SettleSession>, p: u64, proof: ZkProof, session_created_slot: u64) -> Result<()> {
-        check_session_action(&ctx.accounts.session, &ctx.accounts.account, session_created_slot)?;
+        check_session_action(&ctx.accounts.session, &ctx.accounts.market, &ctx.accounts.account, session_created_slot)?;
         // F-Z3: `do_settle` checks the cap first, before the status, window and proof (after the session scope above).
         let owner = ctx.accounts.session.owner;
         let dest = ctx.accounts.dest.key();
@@ -1600,11 +1600,12 @@ fn load_session_head(info: &AccountInfo) -> Result<SessionHead> {
     Ok(head)
 }
 
-/// What every session action on an existing position checks: the session is live and current, and the position
-/// is one it may manage.
-fn check_session_action(session: &Account<ZkSession>, account: &Account<ZkAccount>, created_slot: u64) -> Result<()> {
+/// What every session action on an existing position checks: the session is live and current, the market is of the
+/// session's mint, and the position is one it may manage.
+fn check_session_action(session: &Account<ZkSession>, market: &ZkMarket, account: &Account<ZkAccount>, created_slot: u64) -> Result<()> {
     session.check_live(Clock::get()?.slot)?;
     session.check_created(created_slot)?;
+    require!(market.usdc_mint == session.mint, ZkError::SessionWrongMint);
     let ai = account.to_account_info();
     let opener = read_opener(&ai.try_borrow_data()?);
     session.check_manage(&session.key(), account, opener)
