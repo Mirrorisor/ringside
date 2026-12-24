@@ -8,42 +8,14 @@ import { HermesClient } from "@pythnetwork/hermes-client";
 import { Wallet } from "@coral-xyz/anchor";
 import { createRequire } from "node:module";
 import type { HermesHistory, PostAndRun } from "./filltarget.js";
+import { bindToBinary } from "./pythbind.js";
+
+export { bindToBinary };
 
 // Pyth's ESM build imports jito-ts without file extensions, which Node's ESM loader rejects; the CommonJS build works (as in ../pyth.ts).
 const require_ = createRequire(import.meta.url);
 const { PythSolanaReceiver } = require_("@pythnetwork/pyth-solana-receiver") as { PythSolanaReceiver: typeof Receiver };
-type BnLike = { toString(): string };
-const { parseAccumulatorUpdateData, parsePriceFeedMessage } = require_("@pythnetwork/price-service-sdk") as {
-  parseAccumulatorUpdateData(data: Buffer): { updates: { message: Buffer }[] };
-  parsePriceFeedMessage(message: Buffer): { feedId: Buffer; price: BnLike; confidence: BnLike; exponent: number; publishTime: BnLike; prevPublishTime: BnLike };
-};
 
-type HermesReply = Awaited<ReturnType<HermesHistory["getPriceUpdatesAtTimestamp"]>>;
-
-/**
- * Replaces a Hermes reply's `parsed` with what its binary (the Wormhole-signed accumulator update that gets posted) says for `feedHex`, so a
- * filler or defender decides on exactly the bytes it posts. Throws when the binary does not decode or carries no message for the feed.
- */
-export function bindToBinary(reply: HermesReply, feedHex: string): HermesReply {
-  const want = feedHex.toLowerCase().replace(/^0x/, "");
-  const b64 = reply.binary?.data?.[0];
-  if (!b64) throw new Error("Hermes reply without binary data");
-  const { updates } = parseAccumulatorUpdateData(Buffer.from(b64, "base64"));
-  for (const u of updates) {
-    let m;
-    try { m = parsePriceFeedMessage(u.message); } catch { continue; } // another message type
-    if (m.feedId.toString("hex") !== want) continue;
-    return {
-      binary: { data: [b64] },
-      parsed: [{
-        id: want,
-        price: { price: m.price.toString(), conf: m.confidence.toString(), expo: m.exponent, publish_time: Number(m.publishTime.toString()) },
-        metadata: { prev_publish_time: Number(m.prevPublishTime.toString()) },
-      }],
-    };
-  }
-  throw new Error("Hermes binary has no price message for the feed");
-}
 
 /** A `post` for PythFeedPusher: fetches the latest updates of the feeds from Hermes and writes them to their shard-0 accounts, paid by `payer`. */
 export function hermesFeedPoster(conn: Connection, payer: Keypair, o: { apiKey: string; hermesUrl?: string }): (feedIds: string[]) => Promise<void> {

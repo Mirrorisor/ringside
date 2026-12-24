@@ -149,6 +149,19 @@ test("OC-17b: backup.sh refuses to write a plaintext backup unless BACKUP_REQUIR
   assert.ok(existsSync(join(dir, "docker.log")), "explicit 0 proceeds to the dump");
 });
 
+test("the Hermes proxy service: hardened, never published, and the only new holder of a Hermes key file", () => {
+  const compose = read("deploy/docker-compose.yml");
+  const svc = compose.slice(compose.indexOf("  zk-hermes-proxy:"), compose.indexOf("volumes:\n  ringside-data"));
+  for (const need of [/profiles: \["zk-hermes"\]/, /target: zk-keeper/, /read_only: true/, /cap_drop: \[ALL\]/, /no-new-privileges:true/, /mem_limit: /, /pids_limit: /, /healthcheck:/, /HERMES_TRUSTED_PROXY: caddy/, /path: zk-hermes\.env\n\s+required: false/])
+    assert.match(svc, need);
+  assert.ok(!/^\s+(ports|volumes):/m.test(svc), "no published port, no mounted key");
+  assert.ok(!/zk-keeper\.env/.test(svc));
+  assert.ok(!/zk\.env/.test(svc), "zk.env (RPC URL, other settings) is not loaded here");
+  assert.equal(compose.split("path: zk-hermes.env").length, 2, "no other service reads it");
+  assert.ok(!/^PYTH_API_KEY=./m.test(read("deploy/zk-hermes.env.example")), "the example holds no key");
+  assert.match(read(".gitignore"), /^deploy\/zk-hermes\.env$/m);
+});
+
 import { startLocalnet } from "../scripts/zk-localnet.mjs";
 
 test("the local validator tests refuse a validator without the BLS12-381 syscalls", async () => {

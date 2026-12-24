@@ -3,7 +3,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ComputeBudgetProgram, Keypair, PublicKey } from "@solana/web3.js";
-import { ZK_CU_LIMITS, FULL_CU_LIMIT, ATA_CREATE_CU, MAX_PRIORITY_MICROLAMPORTS, computeBudgetIxs, parsePriorityFee, zkProgram, requestOpenIx, refreshIx, refreshDelegatedIx, settleIx, settleAndCloseIx } from "../dist/zk/program.js";
+import { ZK_CU_LIMITS, ZK_FILL_CU_LIMITS, FULL_CU_LIMIT, ATA_CREATE_CU, MAX_PRIORITY_MICROLAMPORTS, computeBudgetIxs, parsePriorityFee, zkProgram, requestOpenIx, refreshIx, refreshDelegatedIx, settleIx, settleAndCloseIx } from "../dist/zk/program.js";
 import { MAX_REFRESHES_PER_BATCH } from "../dist/zk/refresh-batch.js";
 import { v1LimitsOf, V1_MAX_ACTIONS_PER_TX } from "../dist/zk/keeper-batch.js";
 import { overClientLimits } from "../scripts/check-compute-budgets.mjs";
@@ -28,6 +28,10 @@ test("CH-L-2: limits are the largest measured use in any committed file plus 15%
     assert.ok(ZK_CU_LIMITS[k] < FULL_CU_LIMIT);
   }
   assert.ok(ATA_CREATE_CU > 24_018, "above the most an idempotent ATA create used locally");
+});
+
+test("the page's own Pyth fill is limited the same way: the largest measured fill plus 15%", () => {
+  for (const [k, action] of [["fillOpen", "fill_open"], ["fillClose", "fill_close"]]) assert.equal(ZK_FILL_CU_LIMITS[k], Math.ceil((maxOf(action) * 1.15) / 1000) * 1000, k);
 });
 
 test("the measured limit is used only where the price source was measured; anything else keeps the full limit", () => {

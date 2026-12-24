@@ -5,6 +5,12 @@ export const COPY = {
   title: "Private positions",
   selfFillFinal: "This request can't be filled from this page any more. The keeper or the market's authority will resolve it.",
   selfFillNotYet: "This request can't be filled yet. Try again in a few seconds.",
+  selfFillChanged: "This account changed since it was shown, so nothing was sent. Check your positions and try again.",
+  pythKeeperWillFill: "This request can't be filled from this page right now. The keeper will fill it.",
+  pythCheckFailed: "The check before signing failed, so that step was not sent. Try again in a few seconds, or wait for the keeper.",
+  pythRentLeft: "Filled. The temporary price accounts were not closed, so their rent (about 0.01 SOL) has not come back to your wallet. Use \"Recover temporary rent\" to get it.",
+  fillWalletChanged: "The connected wallet changed, so nothing more was sent. Try again.",
+  pythRentStillLeft: "Some temporary rent is still not recovered. Try again in a minute.",
   banner: "This is a devnet pilot. Nothing here is real money, and it may be reset at any time.",
   keys: "The proving keys are DEV keys from a single-contributor setup. Do not trust them with anything of value.",
   publicList: [
@@ -128,6 +134,8 @@ export const FILL_PRICE_NOTE = "Your open fills at the first price posted after 
 /** Shown with the "Fill it now" button on a pending open nobody filled yet. */
 export const SELF_FILL_NOTE = "Nobody has filled this request yet. You can fill it yourself: the price is the same whoever fills, and your wallet pays the network fee.";
 export const SELF_FILL_BUTTON = "Fill it now";
+/** Added under SELF_FILL_NOTE on a Pyth-priced market. */
+export const PYTH_SELF_FILL_NOTE = "On this market your wallet posts the price itself, so it asks you to sign a few transactions. Most of the cost is temporary rent that comes back when the last one closes the accounts.";
 /** ZKP-04: a refund the wallet's own token account could not take waits in its claim account. */
 export const refundWaitingText = (usdc: string): string => `Refund waiting: ${usdc} USDC`;
 export const REFUND_WAITING_NOTE = "A refund could not go to your USDC account, so it is held for you. Withdraw sends it to your USDC account (created if missing; your wallet pays the small rent).";
@@ -151,3 +159,7 @@ export function durationText(secs: number): string {
   if (secs < 86_400) return `${Math.floor(secs / 3600)}h ${Math.floor((secs % 3600) / 60)}m`;
   return `${Math.floor(secs / 86_400)}d ${Math.floor((secs % 86_400) / 3600)}h`;
 }
+/** Shown when this browser noted price accounts of this wallet that are still open. */
+export const PYTH_TOO_OLD_NOTE = "This close has waited about 30 days, further back than this page can look up its price. The keeper can still fill it.";
+export const PYTH_LEFTOVER_NOTE = "An earlier fill left temporary price accounts open. Closing them returns their rent to your wallet.";
+export const PYTH_LEFTOVER_BUTTON = "Recover temporary rent";

@@ -52,6 +52,8 @@ function toolPage() {
 const benchOn = () => toolPage()?.name === "bench";
 const spikeOn = () => toolPage()?.name === "passkey-spike";
 const provingOn = () => pilotOn() || benchOn();
+// The pilot page's Pyth fill, from the shell or client/.env*. This one reading sets the page's constant and, without the proxy, stubs the SDK.
+const hermesProxyOn = () => (process.env.VITE_ZK_HERMES_PROXY ?? loadEnv(process.env.NODE_ENV ?? "production", process.cwd(), "VITE_").VITE_ZK_HERMES_PROXY) === "1";
 let outDir = "";
 const pilotEntry = (): Plugin => ({
   name: "ringside-private-pilot-entry",
@@ -100,10 +102,13 @@ export default defineConfig({
   root: "app",
   base: toolPage()?.base ?? "/",
   // WALLET_DEPS: a separate npm install (dir holding node_modules/) used when @solana-mobile/wallet-standard-mobile or lightweight-charts is not in client/node_modules.
-  resolve: { preserveSymlinks: true, alias: process.env.WALLET_DEPS ? {
-    "@solana-mobile/wallet-standard-mobile": `${process.env.WALLET_DEPS}/node_modules/@solana-mobile/wallet-standard-mobile/lib/esm/index.browser.js`,
-    "lightweight-charts": `${process.env.WALLET_DEPS}/node_modules/lightweight-charts/dist/lightweight-charts.production.mjs`,
-  } : {} },
+  resolve: { preserveSymlinks: true, alias: {
+    ...(hermesProxyOn() ? {} : { "@pythnetwork/pyth-solana-receiver": resolve(__dirname, "src/zk/page/pyth-off.ts") }),
+    ...(process.env.WALLET_DEPS ? {
+      "@solana-mobile/wallet-standard-mobile": `${process.env.WALLET_DEPS}/node_modules/@solana-mobile/wallet-standard-mobile/lib/esm/index.browser.js`,
+      "lightweight-charts": `${process.env.WALLET_DEPS}/node_modules/lightweight-charts/dist/lightweight-charts.production.mjs`,
+    } : {}),
+  } },
   server: {
     // app/ is linked to the Windows Documents copy; poll so edits there reload the page.
     watch: { usePolling: true, interval: 1000 },
@@ -118,6 +123,7 @@ export default defineConfig({
       // API paths go to the backend, never source files (otherwise the app's code is proxied and 401s).
       "^/social/(?![\\w./-]+\\.(?:ts|js|mjs|map|json)(?:\\?|$))": { target: "http://127.0.0.1:8791", rewrite: (p) => p.replace(/^\/social/, "") },
       "/sponsor": { target: "http://127.0.0.1:8792", rewrite: (p) => p.replace(/^\/sponsor/, "") },
+      "^/hermes/": { target: "http://127.0.0.1:8794" },
       "/copy": { target: "http://127.0.0.1:8793", rewrite: (p) => p.replace(/^\/copy/, "") },
       "/helius": { target: "https://devnet.helius-rpc.com", changeOrigin: true, secure: true, ws: true, rewrite: withKey },
     },
@@ -128,6 +134,7 @@ export default defineConfig({
     "process.env": {}, global: "globalThis",
     // The pilot page refuses proving files other than the ones present here at build time (run `npm run zk:artifacts` first).
     __ZK_PROVING_HASHES__: JSON.stringify(provingOn() ? provingHashes(resolve(__dirname, "app/public/zk")) : {}),
+    __ZK_PYTH_FILLS__: JSON.stringify(hermesProxyOn()),
   },
   build: { outDir: toolPage()?.outDir ?? "../dist-app", copyPublicDir: !toolPage(), emptyOutDir: true, target: "es2022", rollupOptions: { input: inputs() } },
   optimizeDeps: { esbuildOptions: { target: "es2022" } },
