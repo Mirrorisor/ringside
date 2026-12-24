@@ -1,3 +1,4 @@
+import { MAX_AGE_SECS } from "../dist/zk/hermes-proxy.js";
 import test from "node:test";
 import { Keypair } from "@solana/web3.js";
 import { deriveKeys } from "../dist/zk/keys.js";
@@ -9,7 +10,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   initialState, reduce, randomAccountId, sameSignature, openPreview, positionView, rangeBar, graceSecondsLeft, lateClaim, SLOT_SECS,
-  selfFillDue, selfFillTargets, selfFillOffer, isLateOpen, claimRows, SELF_FILL_AFTER_SLOTS, STUCK_OPEN_SLOTS, SELF_FILL_FINAL_ERRORS,
+  selfFillDue, selfFillTargets, selfFillOffer, selfFillTooOld, PYTH_HISTORY_MAX_SECS, isLateOpen, claimRows, SELF_FILL_AFTER_SLOTS, STUCK_OPEN_SLOTS, SELF_FILL_FINAL_ERRORS,
   programLayout, marketLayout, openRefusal,
 } from "../dist/zk/page/state.js";
 import { COPY, REQUIRED_STATEMENTS, statusLabel, graceText, shortAddr, fmtUsdc } from "../dist/zk/page/copy.js";
@@ -986,12 +987,13 @@ test("OC-03: no page code names the v1 unlock text or offers v1 recovery", () =>
 });
 
 // ---- OC-07 self-fill, late opens and ZKP-04 claim rows ----------------------------------------------------------------------------
-const pendingAt = (slot, o = {}) => {
+const plainPendingAt = (slot, o = {}) => {
   let s = reduce(initialState({ ok: true }), { type: "connected", address: "Trader1" });
   s = reduce(s, { type: "keys-ready" });
   s = reduce(s, { type: "market", market: { ...market, fillDelaySlots: 2, openWindowSlots: 100, priceKind: "authority", ...o }, slot, now: 10_000 });
   return reduce(s, { type: "scanned", entries: [{ chain: chain({ status: "pendingOpen", requestSlot: 1_000n }), memo: memo() }] });
 };
+const pendingAt = plainPendingAt;
 
 test("the page offers 'Fill it now' 30 slots after the earliest fill slot, only while the open is pending", () => {
   assert.equal(SELF_FILL_AFTER_SLOTS, 30n);
@@ -1002,8 +1004,13 @@ test("the page offers 'Fill it now' 30 slots after the earliest fill slot, only 
   assert.equal(selfFillDue(chain({ status: "pendingOpen", requestSlot: 1_000n }), {}, 5_000n), false, "no fill delay read yet: wait");
 });
 
-test("no fill offer on a Pyth market, for a request in the stuck range, or after a final answer", () => {
-  assert.deepEqual(selfFillTargets(pendingAt(1_032, { priceKind: "pyth" })), [], "Pyth fills need a posted update: the keeper does them");
+test("the fill offer on a Pyth market; none for a request in the stuck range, or after a final answer", () => {
+  const pendingAt = (slot, o) => ({ ...plainPendingAt(slot, o), pythFills: true });
+  assert.deepEqual(selfFillTargets(pendingAt(1_032, { priceKind: "pyth" })), [{ account: "AcctA", marketId: 0 }], "Pyth: the page posts the update itself");
+  assert.deepEqual(selfFillTargets(pendingAt(1_032, { priceKind: "perpsMarket" })), []);
+  const closing = (priceKind) => selfFillTargets({ ...ready([{ chain: chain({ status: "pendingClose", requestSlot: 1_000n }), memo: memo() }]), pythFills: true, slot: 1_032n, views: { 0: { ...market, fillDelaySlots: 2, openWindowSlots: 150, priceKind } } });
+  assert.deepEqual(closing("pyth"), [{ account: "AcctA", marketId: 0 }], "a pending close on a Pyth market");
+  assert.deepEqual(closing("authority"), [], "Authority closes stay with the keeper");
   assert.deepEqual(selfFillTargets(pendingAt(1_032, { priceKind: undefined })), [], "unknown source: no offer");
   const end = 1_000 + 2 + 100;
   assert.equal(selfFillTargets(pendingAt(end + Number(STUCK_OPEN_SLOTS))).length, 1, "a late fill or a refund is still the fill's own path");
@@ -1025,7 +1032,7 @@ test("what the page remembers per account is kept per creation slot", () => {
   const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
   assert.match(main, /createdSlot: big\(a\.createdSlot\)/, "the scan reads it");
   assert.match(main, /openings\.set\(ck, /);
-  assert.match(main, /const ck = `\$\{tag\}[^`]*\$\{life\}`;/);
+  assert.match(main, /const ck = `\$\{generation\}:\$\{tag\}[^`]*\$\{life\}`;/);
   assert.match(main, /refundChecks\.get\(chain\.account, refundProbe\(marketId, publicKey\), chain\.createdSlot\)/);
   assert.match(main, /lateOpenFromHistory\(chainSetup\(\)\.connection, publicKey, chain\.createdSlot\)/);
   assert.match(main, /tried\.set\(lifeKey\(pos\.chain\), /);
@@ -1043,6 +1050,79 @@ test("the page never fills on its own: only the button does, after a simulation,
   assert.match(main, /fillNow: \(a: string\) => void doSelfFill\(a\)/);
   const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
   assert.match(view, /selfFillOffer\(s, p\)[\s\S]{0,400}hd\.fillNow/);
+});
+
+test("with no Hermes proxy configured, the offer is exactly main's: a pending open on an Authority market and nothing on Pyth", () => {
+  const closing = (priceKind) => ({ ...ready([{ chain: chain({ status: "pendingClose", requestSlot: 1_000n }), memo: memo() }]), slot: 1_032n, views: { 0: { ...market, fillDelaySlots: 2, openWindowSlots: 150, priceKind } } });
+  assert.equal(selfFillTargets(pendingAt(1_032)).length, 1, "Authority, as before");
+  assert.deepEqual(selfFillTargets(pendingAt(1_032, { priceKind: "pyth" })), []);
+  for (const k of ["pyth", "authority"]) assert.deepEqual(selfFillTargets(closing(k)), [], k);
+  assert.equal(initialState({ ok: true }).pythFills, undefined);
+  const on = initialState({ ok: true, pythFills: true });
+  assert.equal(reduce(on, { type: "disconnect" }).pythFills, true, "a build setting, not part of the wallet session");
+});
+
+test("the Pyth fill is behind the build setting: without it the page asks the proxy nothing, reads and offers no leftovers", () => {
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  // Written so Vite replaces it with a constant and the build drops the code behind it.
+  assert.match(main, /const PYTH_FILLS = __ZK_PYTH_FILLS__;/);
+  assert.match(main, /pythFills: PYTH_FILLS/);
+  const fn = (name) => main.slice(main.indexOf(`async function ${name}(`), main.indexOf("\n}\n", main.indexOf(`async function ${name}(`)));
+  assert.match(fn("doSelfFill"), /if \(PYTH_FILLS && m\.source\.kind === "pyth"\) return doPythSelfFill\(/);
+  for (const f of ["readLeftovers", "doRecoverRent"]) assert.match(fn(f), /^async function \w+\(\) \{\n  if \(!PYTH_FILLS \|\| !external\) return;/, f);
+  assert.equal(main.split("doPythSelfFill(").length, 3, "one definition and the one gated call");
+});
+
+test("both self-fill paths stop once the wallet is no longer the one that pressed the button", () => {
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const fn = (name) => main.slice(main.indexOf(`async function ${name}(`), main.indexOf("\n}\n", main.indexOf(`async function ${name}(`)));
+  assert.match(fn("doSelfFill"), /const still = walletStill\(\);/);
+  assert.match(fn("doSelfFill"), /await send\(ixs, async \(\) => still\(\)\);/);
+  for (const f of ["doPythSelfFill", "doRecoverRent"]) assert.match(fn(f), /\bstill\b\s*[,:}]/, f);
+});
+
+test("HM-L-4: a close older than the proxy can serve gets a plain reason instead of the button", () => {
+  const at = (age, o = {}) => ({ ...ready([{ chain: chain({ status: "pendingClose", requestSlot: 1_000n, closedTs: 10_000 }), memo: memo() }]), pythFills: true, slot: 1_032n, now: 10_000 + age, views: { 0: { ...market, fillDelaySlots: 2, openWindowSlots: 150, priceKind: "pyth" } }, ...o });
+  const day = 86_400;
+  assert.equal(PYTH_HISTORY_MAX_SECS, MAX_AGE_SECS, "the page and the proxy look back equally far");
+  assert.ok(MAX_AGE_SECS >= 30 * day);
+  const fresh = at(29 * day), old = at(PYTH_HISTORY_MAX_SECS);
+  assert.equal(selfFillOffer(fresh, fresh.positions[0]), true);
+  assert.equal(selfFillTooOld(fresh, fresh.positions[0]), false);
+  assert.equal(selfFillOffer(old, old.positions[0]), false);
+  assert.equal(selfFillTooOld(old, old.positions[0]), true);
+  const off = at(PYTH_HISTORY_MAX_SECS, { pythFills: undefined });
+  assert.equal(selfFillTooOld(off, off.positions[0]), false, "nothing new without the setting");
+  const view = readFileSync(new URL("../app/private/view.ts", import.meta.url), "utf8");
+  assert.match(view, /selfFillTooOld\(s, p\)[\s\S]{0,120}PYTH_TOO_OLD_NOTE/);
+});
+
+test("under a page and program mismatch a Pyth fill is offered only where it is a way out", () => {
+  const mismatch = (s) => reduce(s, { type: "program-mismatch" });
+  const open = (slot, priceKind) => mismatch({ ...plainPendingAt(slot, { priceKind }), pythFills: true });
+  const end = 1_000 + 2 + 100; // request, fill delay, open window
+  assert.deepEqual(selfFillTargets(open(1_032, "pyth")), [], "inside the window the fill would open a position");
+  assert.deepEqual(selfFillTargets(open(end, "pyth")), [], "the last slot that opens");
+  assert.equal(selfFillTargets(open(end + 1, "pyth")).length, 1, "past it: a refund, or an open that is closing at once");
+  const closing = mismatch({ ...ready([{ chain: chain({ status: "pendingClose", requestSlot: 1_000n }), memo: memo() }]), pythFills: true, slot: 1_032n, views: { 0: { ...market, fillDelaySlots: 2, openWindowSlots: 150, priceKind: "pyth" } } });
+  assert.equal(selfFillTargets(closing).length, 1, "a pending close leads to its settle");
+  assert.equal(selfFillTargets(open(1_032, "authority")).length, 1, "the Authority fill is as main has it");
+});
+
+test("a disconnect keeps the build's fill setting and the mismatch", () => {
+  const s = reduce(reduce(initialState({ ok: true, pythFills: true }), { type: "program-mismatch" }), { type: "disconnect" });
+  assert.deepEqual([s.pythFills, s.programMismatch], [true, true]);
+});
+
+test("no fill starts for an account created in another slot than the one listed, and leftovers do not wait for the reads", () => {
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const fn = (head) => main.slice(main.indexOf(head), main.indexOf("\n}\n", main.indexOf(head)));
+  const fill = fn("async function doSelfFill(");
+  const check = fill.indexOf("big(a.createdSlot) !== pos.chain.createdSlot) throw new Error(COPY.selfFillChanged)");
+  assert.ok(check > fill.indexOf(".zkAccount.fetch(") && check < fill.indexOf("doPythSelfFill(") && check < fill.indexOf("fillOpenIx("), "checked on the account just read, before either fill");
+  assert.match(fill, /m\.source\.kind === "pyth" && !selfFillOffer\(state, pos\)\) return;/);
+  const poll = fn("async function poll(");
+  assert.ok(poll.indexOf("readLeftovers()") > 0 && poll.indexOf("readLeftovers()") < poll.indexOf("try {"));
 });
 
 test("a late open is labelled from its own close request", () => {

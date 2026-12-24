@@ -83,7 +83,9 @@ export const KEYRING_COPY = {
   hasPositions: "This wallet already has private positions opened with wallet sign-in. Sign in with your wallet first; then you can move to a passkey.",
   moveOffer: "Move to a passkey: one tap unlocks next time, and new positions get a key a look-alike site can't get. Your open positions keep their old key until they close, and the passkey opens them too.",
   moveButton: "Move to a passkey",
+  olderKeyring: "The network served an older copy of your keyring than this device has seen. If you replaced your keys recently, don't open positions now: reload in a few minutes.",
   oldKeyBadge: "Opened with your old key",
+  oldKeyBannerRotated: "Some positions still use your previous key. Anyone who had it can still read them. Close and reopen them when it suits you.",
   oldKeyBanner: "Some positions still use the key from wallet sign-in, which a look-alike site could ask you to sign for. Close and reopen them when it suits you.",
   unlockTitle: "Unlock your positions",
   unlockBody: "This wallet's trading key is protected by a passkey and a recovery code. Your keys stay in this tab's memory.",
@@ -98,7 +100,7 @@ export const KEYRING_COPY = {
   oldSignIn: "Sign in with your wallet to manage positions opened before the move",
   passkeysOff: "This wallet's trading key is kept in a passkey keyring, and passkeys are switched off on this page, so it can't open new positions here. You can still close and refund your positions after signing in. Settling needs the key that opened the position: your wallet for positions from wallet sign-in, your recovery code or wallet signature for the others.",
   paused: "New passkey set-ups are paused. Wallets that already have a keyring unlock as usual.",
-  leaked: "Think your keys leaked (your recovery code, a passkey or a wallet signature)? Changing the ways in does not lock out anyone who already has one, and they can still read your positions. Close your open positions, then set up new keys with a new wallet: this page can't yet replace a wallet's keys.",
+  leaked: "Think your keys leaked (your recovery code, a passkey or a wallet signature)? Changing the ways in does not lock out anyone who already has one, and they can still read your positions. Close your open positions, unlock, and use Replace my keys so that new positions get keys they don't have. It can't hide what they could already read. If your wallet itself is compromised, use a new wallet.",
   cancel: "Cancel",
   typeBackLabel: "Four characters",
 } as const;

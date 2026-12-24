@@ -118,7 +118,7 @@ test("with passkeys off a keyring is still shown, without the passkey button", (
 test("copy never says a new code or a removal locks out someone who has the old one", () => {
   const all = Object.values(MANAGE_COPY).join(" ");
   assert.doesNotMatch(all, /old (one|code) (no longer works|stops working)|can't unlock your positions|can no longer open your positions/i);
-  for (const k of ["newCodeBody", "codeReplaced", "removeAsk", "removed", "passkeyOnlyBody", "dropOldBody"]) assert.match(MANAGE_COPY[k], /(does not|doesn't|won't) lock out|can still read/i, k);
+  for (const k of ["newCodeBody", "codeReplaced", "removeAsk", "removed", "passkeyOnlyBody", "dropOldBody", "dropOldBodyRotated", "rekeyLimits", "rekeyDone"]) assert.match(MANAGE_COPY[k], /(does not|doesn't|won't) lock out|can still read/i, k);
   for (const c of [MANAGE_COPY.leaked, KEYRING_COPY.leaked]) {
     assert.match(c, /close your open positions/i);
     assert.match(c, /new wallet/i);
@@ -128,26 +128,48 @@ test("copy never says a new code or a removal locks out someone who has the old 
 // ---- unknown network results ----
 const { resolveChange, sendFate, markFate } = await import("../dist/zk/page/outcome.js").catch(() => ({}));
 
-test("a lost reply is resolved from the chain: landed, not landed, or unknown", async () => {
-  const k = (version, has) => async () => ({ version, has });
-  const p = { fate: { mayLand: true, lastValidBlockHeight: 100 }, expectedVersion: 7n, applied: (x) => x.has, height: async () => 50 };
-  assert.equal(await resolveChange({ ...p, read: k(8n, true) }), "landed");
-  assert.equal(await resolveChange({ ...p, read: k(7n, false) }), "unknown");
-  assert.equal(await resolveChange({ ...p, read: k(9n, false) }), "not-landed", "the version moved on, so it never can");
-  assert.equal(await resolveChange({ ...p, read: k(7n, false), height: async () => 101 }), "not-landed", "its blockhash expired");
-  assert.equal(await resolveChange({ ...p, read: async () => { throw new Error("down"); } }), "unknown");
-  assert.equal(await resolveChange({ ...p, read: k(7n, false), height: async () => { throw new Error("down"); } }), "unknown");
+const down = async () => { throw new Error("down"); };
+/** `now` is the confirmed read, `final` the block height and keyring at finalized. */
+const ask = (now, final, o = {}) => resolveChange({ fate: { mayLand: true, lastValidBlockHeight: 100 }, expectedVersion: 7n, applied: (x) => x.has, ...o, read: now, final });
+const k = (version, has = false) => async () => ({ version, has });
+const at = (height, read) => async () => ({ height, k: await read() });
+
+test("a lost reply is resolved from the chain: landed, not landed, or not known yet", async () => {
+  assert.equal(await ask(k(8n, true), down), "landed");
+  assert.equal(await ask(down, at(101, k(8n, true))), "landed");
+  assert.equal(await ask(k(7n), at(50, k(7n))), "unknown", "the blockhash can still be used");
+  assert.equal(await ask(k(7n), at(100, k(7n))), "unknown", "height 100 is still valid");
+  assert.equal(await ask(k(7n), at(101, k(7n))), "not-landed", "expired, and a finalized read past it shows the old version");
+});
+
+test("one read never says a change did not land", async () => {
+  assert.equal(await ask(k(9n), at(50, k(9n))), "unknown", "a moved version before expiry");
+  assert.equal(await ask(k(6n), at(101, k(6n))), "unknown", "a node that is behind");
+  assert.equal(await ask(k(7n), at(101, async () => null)), "not-landed", "closed: the change needs the account");
+  assert.equal(await ask(down, down), "unknown");
+  assert.equal(await ask(k(7n), down), "unknown");
+  assert.equal(await ask(k(9n), at(101, k(9n))), "not-landed", "expired and moved past: it never can");
 });
 
 test("a transaction that was never sent did not land; an error without a fate may have", async () => {
   const e = markFate(new Error("User rejected"), { mayLand: false, lastValidBlockHeight: 0 });
   assert.equal(sendFate(e).mayLand, false);
   assert.equal(sendFate(new Error("boom")).mayLand, true);
-  assert.equal(await resolveChange({ fate: sendFate(e), expectedVersion: 7n, applied: () => false, height: async () => 0, read: async () => { throw new Error("down"); } }), "not-landed");
+  assert.equal(await ask(down, down, { fate: sendFate(e) }), "not-landed");
 });
 
-test("a new keyring that lost to another one never lands", async () => {
-  const fate = { mayLand: true, lastValidBlockHeight: 100 };
-  assert.equal(await resolveChange({ fate, expectedVersion: null, applied: () => false, height: async () => 0, read: async () => ({ version: 1n }) }), "not-landed");
-  assert.equal(await resolveChange({ fate, expectedVersion: null, applied: () => false, height: async () => 0, read: async () => null }), "unknown");
+test("a new keyring that lost to another one is settled only after expiry", async () => {
+  const fresh = { expectedVersion: null };
+  assert.equal(await ask(k(1n), at(50, k(1n)), fresh), "unknown");
+  assert.equal(await ask(k(1n), at(101, k(1n)), fresh), "not-landed");
+  assert.equal(await ask(async () => null, at(101, async () => null), fresh), "not-landed");
+  assert.equal(await ask(async () => null, at(50, async () => null), fresh), "unknown");
+});
+
+test("once a signed transaction was handed to the RPC, no error from it says it was not sent", () => {
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const send = main.slice(main.indexOf("async function send(ixs"), main.indexOf("const outcomeOf"));
+  assert.match(send, /mayLand: true/);
+  assert.equal(send.match(/mayLand: false/g).length, 1, "only the starting value, before anything was broadcast");
+  assert.match(main.slice(main.indexOf("const outcomeOf"), main.indexOf("// ---- proving files")), /getEpochInfo\("finalized"\)[\s\S]*minContextSlot/);
 });

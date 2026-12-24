@@ -51,6 +51,11 @@ export const ZK_CU_LIMITS = {
   settleAndClose: 214_000 + ATA_CREATE_CU,
 } as const;
 export type ZkCuKind = keyof typeof ZK_CU_LIMITS;
+/**
+ * The same rule for the fill instructions, which only the /private page's own Pyth fill adds to a limit (page/pythfill.ts): the keeper and
+ * the Authority self-fill send theirs on the default budget.
+ */
+export const ZK_FILL_CU_LIMITS = { fillOpen: 49_000, fillClose: 18_000 } as const;
 /** The limit for a market whose price source was not measured (a launch market reads the perps market), or was not said. */
 export const FULL_CU_LIMIT = 400_000;
 /** The largest priority fee a builder accepts, in micro-lamports per compute unit. */

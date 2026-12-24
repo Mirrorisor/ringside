@@ -1,11 +1,12 @@
 /** DOM for the pilot page. Pure rendering of a State; every action goes through `Handlers`. No secrets are ever passed in. */
-import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel, LATE_OPEN_LABEL, FILL_PRICE_NOTE, SELF_FILL_NOTE, SELF_FILL_BUTTON, refundWaitingText, REFUND_WAITING_NOTE } from "./copy";
-import { claimRows, selfFillOffer, lateClaim, leverageCap, marketListed, marketsLoaded, openOffered, openPreview, openRefusal, positionsByMarket, positionView, watchtowerWarning, preUpgradeView, outdatedView, SESSIONS_UNREAD_COPY, type OutdatedView, type PositionView, type PreUpgradeView, type State } from "./state";
+import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel, LATE_OPEN_LABEL, FILL_PRICE_NOTE, SELF_FILL_NOTE, PYTH_LEFTOVER_NOTE, PYTH_LEFTOVER_BUTTON, PYTH_TOO_OLD_NOTE, PYTH_SELF_FILL_NOTE, SELF_FILL_BUTTON, refundWaitingText, REFUND_WAITING_NOTE } from "./copy";
+import { claimRows, selfFillOffer, selfFillTooOld, lateClaim, leverageCap, marketListed, marketsLoaded, openOffered, openPreview, openRefusal, positionsByMarket, positionView, watchtowerWarning, preUpgradeView, outdatedView, SESSIONS_UNREAD_COPY, type OutdatedView, type PositionView, type PreUpgradeView, type State } from "./state";
 import { isMemecoinMarket, privacyLine } from "../../src/zk/page/markets";
 import { isPublic, myPublic, parseThesisForm, sharedFingerprint, sharedWith, type FeedPosition, type FeedThesis, type SocialState } from "../../src/zk/page/social";
 import { KEYRING_COPY, walletSignInAllowed, type KeyringPanel } from "../../src/zk/page/keyring";
 import { GROUP_WORDS, SETUP_COPY } from "../../src/zk/setup";
 import { KIND_LABEL, MANAGE_COPY, lastUsedText, type ManagePanel, type WayIn } from "../../src/zk/page/manage";
+import type { RekeyProgress } from "../../src/zk/rekey";
 import type { EnvelopeKind } from "../../src/zk/keyring";
 
 type Child = Node | string | null | false | undefined;
@@ -45,7 +46,9 @@ export interface Handlers {
   refundOutdated(account: string): void;
   /** ZKP-04: withdraws the claim balance of a market to the wallet's USDC account. */
   withdrawClaim(marketId: number): void;
-  /** Only from a pending open's "Fill it now" button: the one way the page asks the wallet to fill. */
+  /** Only from the "Recover temporary rent" button. */
+  recoverRent(): void;
+  /** Only from a pending request's "Fill it now" button: the one way the page asks the wallet to fill. */
   fillNow(account: string): void;
   /** Social (all optional features of the pilot): see src/zk/page/social.ts. */
   socialSignIn(): void;
@@ -95,6 +98,14 @@ export interface Handlers {
     manageRemove(): void;
     manageCancel(): void;
     manageDropOld(): void;
+    manageRekey(): void;
+    /** One tap of a passkey to keep, or the wallet's two signatures. */
+    manageRekeyPasskey(): void;
+    manageRekeyWallet(): void;
+    manageRekeyDropWallet(): void;
+    manageRekeyNext(): void;
+    manageBackToWays(): void;
+    manageRekeySave(text: string): void;
   };
 }
 
@@ -103,7 +114,7 @@ export interface KeyringView {
   panel: KeyringPanel;
   code: string | null;
   /** Present once the keyring is open in this tab. `code` is a new recovery code, only while it is shown. */
-  manage?: { panel: ManagePanel; ways: WayIn[]; canDropOld: boolean; canAddWallet: boolean; passkeyOnly: boolean; code: string | null } | null;
+  manage?: { panel: ManagePanel; ways: WayIn[]; canDropOld: boolean; rotated: boolean; canAddWallet: boolean; canKeepWallet: boolean; passkeyOnly: boolean; code: string | null; rekey: RekeyProgress | null } | null;
 }
 
 /** What the social sections need beyond the page state. `enabled` is false when no social service is configured. */
@@ -248,10 +259,13 @@ export function mount(root: HTMLElement, watchtowerConfigured = false) {
     keys.set("pos-confirm", ck);
     const views = s.positions.map((p) => positionView(s, p));
     const claims = claimRows(s);
-    const pkey = JSON.stringify([claims.map((c) => [c.marketId, c.amount.toString()]), s.selfFillFinal, s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, s.reclaimable, s.closable, s.outdated.map((x) => [x.account, x.chain.status, x.check]), s.preUpgrade.map((x) => [x.account, x.chain.status, x.chain.outOfRangeSince.toString()]), soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.shareAsk, soc.state.given.map((g) => [g.account, g.viewer, g.fingerprint]), soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.oldKey === true, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
+    const pkey = JSON.stringify([claims.map((c) => [c.marketId, c.amount.toString()]), s.selfFillFinal, s.pythLeftovers, s.step, s.busy, s.now, s.slot.toString(), s.markets.map((m) => `${m.id}:${s.views[m.id]?.markQ64}`), s.notYours, s.reclaimable, s.closable, s.outdated.map((x) => [x.account, x.chain.status, x.check]), s.preUpgrade.map((x) => [x.account, x.chain.status, x.chain.outOfRangeSince.toString()]), soc.state.confirm, soc.state.revealed, soc.state.busy, soc.state.shareAsk, soc.state.given.map((g) => [g.account, g.viewer, g.fingerprint]), soc.state.feed?.positions.map((p) => p.account), s.confirm, views.map((v) => [v.position.account, v.position.oldKey === true, v.position.chain.status, v.position.chain.lo.toString(), v.position.chain.outOfRangeSince.toString()])]);
     paint("positions", pkey, () => {
       if (s.step !== "ready") return [];
       const out: Node[] = [h("h2", null, "Your positions")];
+      if (s.pythLeftovers) out.push(h("section", { class: "card", "aria-label": "Temporary rent" },
+        h("p", { class: "muted" }, PYTH_LEFTOVER_NOTE),
+        h("button", { disabled: !!s.busy, onclick: () => hd.recoverRent() }, PYTH_LEFTOVER_BUTTON)));
       for (const c of claims) out.push(h("section", { class: "card", "aria-label": "Refund waiting" },
         h("header", null, h("h3", null, `${c.coin}: ${refundWaitingText(fmtUsdc(c.amount))}`)),
         h("p", { class: "muted" }, REFUND_WAITING_NOTE),
@@ -269,7 +283,7 @@ export function mount(root: HTMLElement, watchtowerConfigured = false) {
         ...s.preUpgrade.map((x) => preUpgradeCard(preUpgradeView(s, x), hd, s.markets.find((m) => m.id === x.marketId)?.coin ?? `Market ${x.marketId}`)));
       if (!views.length && !s.preUpgrade.length && !s.outdated.length && !s.notYours.length) out.push(h("section", { class: "card" }, h("p", { class: "muted" }, "No positions on this wallet yet.")));
       // After a move to a passkey: positions still on the wallet sign-in key are safe to keep, but better closed and reopened.
-      if (views.some((v) => v.position.oldKey && v.position.chain.status === "open")) out.push(h("section", { class: "card", role: "note" }, h("p", { class: "muted" }, KEYRING_COPY.oldKeyBanner)));
+      if (views.some((v) => v.position.oldKey && v.position.chain.status === "open")) out.push(h("section", { class: "card", role: "note" }, h("p", { class: "muted" }, kr.manage?.rotated ? KEYRING_COPY.oldKeyBannerRotated : KEYRING_COPY.oldKeyBanner)));
       const byAccount = new Map(views.map((v) => [v.position.account, v]));
       const groups = positionsByMarket(s);
       for (const g of groups) {
@@ -329,10 +343,12 @@ function card(s: State, v: PositionView, hd: Handlers, soc: SocialView, coin: st
   if (v.refreshDue || c.status === "open") acts.push(h("button", { disabled: !!s.busy, onclick: () => hd.refresh(p.account) }, v.refreshDue ? "Refresh range now" : "Refresh range"));
   const asking = s.confirm?.account === p.account ? s.confirm.kind : null;
   if (c.status === "open" && asking !== "close") acts.push(h("button", { class: "primary", disabled: !v.canClose, onclick: () => hd.askConfirm("close", p.account) }, "Close…"));
-  if (c.status === "pendingOpen" && selfFillOffer(s, p)) {
+  if (selfFillOffer(s, p)) {
     kids.push(h("p", { class: "muted" }, SELF_FILL_NOTE));
+    if ((s.views[p.marketId] ?? s.market)?.priceKind === "pyth") kids.push(h("p", { class: "muted" }, PYTH_SELF_FILL_NOTE));
     acts.push(h("button", { disabled: !!s.busy, onclick: () => hd.fillNow(p.account) }, SELF_FILL_BUTTON));
-  } else if (c.status === "pendingOpen" || c.status === "pendingClose") acts.push(h("span", { class: "muted" }, "Waiting for the keeper to fill. This takes a few seconds."));
+  } else if (selfFillTooOld(s, p)) acts.push(h("span", { class: "muted" }, PYTH_TOO_OLD_NOTE));
+  else if (c.status === "pendingOpen" || c.status === "pendingClose") acts.push(h("span", { class: "muted" }, "Waiting for the keeper to fill. This takes a few seconds."));
   if (v.canSettle && v.forfeited && asking !== "claim-late") acts.push(h("button", { class: "primary", onclick: () => hd.askConfirm("claim-late", p.account) }, "Claim late (penalty applies)…"));
   else if (v.canSettle && !v.forfeited) acts.push(h("button", { class: "primary", onclick: () => hd.settle(p.account) }, "Settle and collect"));
   if (v.canReclaim) acts.push(h("button", { onclick: () => hd.reclaim(p.account) }, "Done: reclaim rent"));
@@ -633,6 +649,7 @@ function manageCard(m: NonNullable<KeyringView["manage"]>, hd: Handlers): Node[]
       p.busy ? null : h("button", { class: "link", onclick: k.manageBackToCode }, "Show the code again"),
       p.busy ? null : h("button", { class: "link", onclick: k.manageCancel }, MANAGE_COPY.cancel))];
   }
+  if (p.view === "rekey") return rekeyCard(m, hd);
   const now = Date.now();
   const rows = m.ways.map((w) => {
     const asking = p.confirm && p.confirm.kind === w.kind && p.confirm.idHex === w.idHex;
@@ -655,7 +672,44 @@ function manageCard(m: NonNullable<KeyringView["manage"]>, hd: Handlers): Node[]
     h("p", { class: "muted" }, MANAGE_COPY.leaked),
     m.canAddWallet ? h("div", null, h("p", { class: "muted" }, MANAGE_COPY.addWalletBody),
       h("button", { onclick: k.manageAddWallet, disabled: p.busy !== null || p.confirm !== null }, MANAGE_COPY.addWallet)) : null,
-    m.canDropOld ? h("div", null, h("p", { class: "muted" }, MANAGE_COPY.dropOldBody),
+    m.canDropOld ? h("div", null, h("p", { class: "muted" }, m.rotated ? MANAGE_COPY.dropOldBodyRotated : MANAGE_COPY.dropOldBody),
       h("button", { onclick: k.manageDropOld, disabled: p.busy !== null || p.confirm !== null }, MANAGE_COPY.dropOld)) : null,
+    h("div", null, h("p", { class: "muted" }, MANAGE_COPY.rekeyOffer), h("p", { class: "muted" }, MANAGE_COPY.rekeyLimits),
+      h("button", { onclick: k.manageRekey, disabled: p.busy !== null || p.confirm !== null }, MANAGE_COPY.rekeyTitle)),
     busy, err, p.notice ? h("p", { role: "status" }, p.notice) : null)];
+}
+
+/** Replacing the keys: the ways in to keep, the new code, then the type-back that saves it. */
+function rekeyCard(m: NonNullable<KeyringView["manage"]>, hd: Handlers): Node[] {
+  const k = hd.keyring;
+  const p = m.panel;
+  const r = m.rekey;
+  if (p.view !== "rekey" || !r) return [];
+  const off = p.busy !== null;
+  const err = p.error ? h("p", { class: "err", role: "alert" }, p.error) : null;
+  const busy = p.busy ? h("p", { role: "status" }, h("b", null, p.busy)) : null;
+  const cancel = off ? null : h("button", { class: "link", onclick: k.manageCancel }, MANAGE_COPY.cancel);
+  const card = (...kids: Child[]) => [h("section", { class: "card" }, h("h2", null, MANAGE_COPY.rekeyTitle), ...kids)];
+  if (p.step === "ways") {
+    return card(h("p", null, MANAGE_COPY.rekeyWaysBody), h("p", { class: "muted" }, MANAGE_COPY.rekeyLimits),
+      r.passkeys.total ? h("div", null, h("p", null, MANAGE_COPY.rekeyPasskeys.replace("{done}", String(r.passkeys.done)).replace("{total}", String(r.passkeys.total))),
+        r.passkeys.done < r.passkeys.total ? h("button", { onclick: k.manageRekeyPasskey, disabled: off }, MANAGE_COPY.rekeyTap) : null) : null,
+      r.wallet === "offer" ? h("div", null, h("p", { class: "muted" }, MANAGE_COPY.rekeyWalletWarn), m.canKeepWallet ? h("button", { onclick: k.manageRekeyWallet, disabled: off }, MANAGE_COPY.rekeyWallet) : null) : null,
+      r.wallet === "kept" ? h("p", null, MANAGE_COPY.rekeyWalletKept, " ", h("button", { class: "link", onclick: k.manageRekeyDropWallet, disabled: off }, MANAGE_COPY.rekeyWalletDrop)) : null,
+      h("div", null, h("button", { class: "primary", onclick: k.manageRekeyNext, disabled: off || !r.enough }, MANAGE_COPY.rekeyNext)),
+      busy, err, cancel);
+  }
+  if (p.step === "show") {
+    return card(h("p", null, MANAGE_COPY.rekeyCodeBody),
+      h("pre", { class: "code", "aria-label": "New recovery code" }, m.code ?? ""),
+      h("button", { class: "primary", onclick: k.manageCodeSaved }, MANAGE_COPY.newCodeSaved), err,
+      p.sealed ? null : h("button", { class: "link", onclick: k.manageBackToWays }, "Back"), cancel);
+  }
+  let input: HTMLInputElement | null = null;
+  return card(h("p", null, MANAGE_COPY.newCodeCheck.replace("{group}", GROUP_WORDS[p.typeBackGroup])),
+    h("form", { onsubmit: (e: Event) => { e.preventDefault(); if (input) k.manageRekeySave(input.value); } },
+      h("label", null, KEYRING_COPY.typeBackLabel, " ", input = h("input", { autocomplete: "off", spellcheck: "false", autocapitalize: "characters", maxlength: "4", size: "6", disabled: off }) as HTMLInputElement),
+      " ", h("button", { type: "submit", class: "primary", disabled: off }, MANAGE_COPY.rekeySave)),
+    busy, err,
+    off ? null : h("button", { class: "link", onclick: k.manageBackToCode }, "Show the code again"), cancel);
 }

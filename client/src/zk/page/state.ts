@@ -177,6 +177,10 @@ export interface State {
   unconfirmed?: number[];
   /** ZKP-04: refunds waiting in this wallet's claim account, by market id (only markets read so far; 0 or absent = none). */
   claims?: Record<number, bigint>;
+  /** Pyth self-fills of this wallet whose temporary accounts are still open (pythleftovers.ts). */
+  pythLeftovers?: number;
+  /** The build names a Hermes proxy (VITE_ZK_HERMES_PROXY=1): the page may fill on Pyth markets. */
+  pythFills?: boolean;
   /** Pending opens the page found it cannot fill (a final program answer): it does not offer to fill them again. */
   selfFillFinal?: string[];
 }
@@ -205,14 +209,16 @@ export type Event =
   | { type: "error"; message: string }
   | { type: "claims"; claims: Record<number, bigint> }
   | { type: "self-fill-final"; account: string }
+  | { type: "pyth-leftovers"; count: number }
   | { type: "disconnect" };
 
 /** Shown when the lookup of which positions a trading session opened failed. */
 export const SESSIONS_UNREAD_COPY = "Trading session positions could not be checked just now. Positions a session opened may be missing or unreadable until the next refresh.";
 
-export function initialState(cfg: { ok: boolean; missing?: string[]; markets?: MarketEntry[] }): State {
+export function initialState(cfg: { ok: boolean; missing?: string[]; markets?: MarketEntry[]; pythFills?: boolean }): State {
   const markets = cfg.markets ?? [];
   return {
+    pythFills: cfg.pythFills,
     step: cfg.ok ? "disconnected" : "unconfigured", missing: cfg.missing ?? [], address: null, positions: [], preUpgrade: [], outdated: [], notYours: [], reclaimable: [], closable: [], confirm: null,
     markets, marketId: markets[0]?.id ?? 0, views: {}, market: null, slot: 0n, now: 0, form: { side: 0, tierIndex: 0, leverage: 2, widthIndex: 0 }, busy: null, error: null,
   };
@@ -395,11 +401,12 @@ export function reduce(s: State, e: Event): State {
     case "idle": return { ...s, busy: null };
     case "error": return { ...s, busy: null, error: e.message };
     case "claims": return { ...s, claims: e.claims };
+    case "pyth-leftovers": return { ...s, pythLeftovers: e.count };
     case "self-fill-final": {
       const p = s.positions.find((x) => x.account === e.account);
       return p ? { ...s, selfFillFinal: [...new Set([...(s.selfFillFinal ?? []), lifeKey(p.chain)])] } : s;
     }
-    case "disconnect": return { ...initialState({ ok: true, markets: s.markets }), marketId: s.marketId, views: s.views, form: s.form, market: s.market, slot: s.slot, now: s.now, programMismatch: s.programMismatch };
+    case "disconnect": return { ...initialState({ ok: true, markets: s.markets, pythFills: s.pythFills }), marketId: s.marketId, views: s.views, form: s.form, market: s.market, slot: s.slot, now: s.now, programMismatch: s.programMismatch };
   }
 }
 
@@ -589,25 +596,48 @@ export const STUCK_OPEN_SLOTS = 216_000n;
 
 /** Still PendingOpen at `request_slot + fill_delay + 30` or later. */
 export function selfFillDue(c: ChainAccount, view: Pick<MarketView, "fillDelaySlots"> | null | undefined, slot: bigint): boolean {
-  if (c.status !== "pendingOpen" || c.requestSlot === undefined || view?.fillDelaySlots === undefined) return false;
+  if ((c.status !== "pendingOpen" && c.status !== "pendingClose") || c.requestSlot === undefined || view?.fillDelaySlots === undefined) return false;
   return slot >= c.requestSlot + BigInt(view.fillDelaySlots) + SELF_FILL_AFTER_SLOTS;
 }
 
+/** The Hermes proxy serves publish times up to this old (hermes-proxy.ts MAX_AGE_SECS). */
+export const PYTH_HISTORY_MAX_SECS = 30 * 86_400;
+/** The offer stops this long before, so that a click near the edge is still served. */
+const PYTH_HISTORY_MARGIN_SECS = 3_600;
+
+/** A due pending close on a Pyth market whose price is further back than the proxy serves: the page says why instead of offering it. */
+export function selfFillTooOld(s: State, p: { account: string; marketId: number; chain: ChainAccount }): boolean {
+  const view = s.views[p.marketId] ?? (p.marketId === s.marketId ? s.market : null);
+  return s.pythFills === true && view?.priceKind === "pyth" && p.chain.status === "pendingClose" && selfFillDue(p.chain, view, s.slot)
+    && s.now - p.chain.closedTs > PYTH_HISTORY_MAX_SECS - PYTH_HISTORY_MARGIN_SECS;
+}
+
 /**
- * Whether the page shows "Fill it now" for a pending open. The wallet is only ever asked after that click, and only after a simulation passed.
- * Offered when the request is due and still pending, on an Authority-priced market (a Pyth fill needs the historical update posted first,
- * which the page cannot do yet; the keeper does), not yet in the authority's stuck range, and not already answered with a final error.
+ * Whether the page shows "Fill it now". The wallet is only ever asked after that click, and only after a simulation passed. Offered when the
+ * request is due and still pending and not already answered with a final error: a pending open not yet in the authority's stuck range, on an
+ * Authority market or, when the build names a Hermes proxy, a Pyth market; and with that proxy a pending close on a Pyth market too (the page
+ * posts the price itself, pythfill.ts).
  */
 export function selfFillOffer(s: State, p: { account: string; marketId: number; chain: ChainAccount }): boolean {
   const view = s.views[p.marketId] ?? (p.marketId === s.marketId ? s.market : null);
-  if (!view || view.priceKind !== "authority" || !selfFillDue(p.chain, view, s.slot)) return false;
+  const pyth = s.pythFills === true && view?.priceKind === "pyth";
+  if (!view || (view.priceKind !== "authority" && !pyth) || !selfFillDue(p.chain, view, s.slot)) return false;
   if ((s.selfFillFinal ?? []).includes(lifeKey(p.chain))) return false;
+  // Under a mismatch nothing is opened, so a Pyth fill is offered only as a way out: of a pending close, or of an open past its window (it is
+  // refunded, or closes at once). The Authority fill is offered as before.
+  if (s.programMismatch && pyth && p.chain.status === "pendingOpen" && !pastOpenWindow(s, p.chain, view)) return false;
+  if (p.chain.status === "pendingClose") return pyth && !selfFillTooOld(s, p);
   if (view.openWindowSlots === undefined || p.chain.requestSlot === undefined) return false;
   const end = p.chain.requestSlot + BigInt(view.fillDelaySlots ?? 0) + BigInt(view.openWindowSlots);
   return s.slot <= end + STUCK_OPEN_SLOTS;
 }
 
-/** The owner's pending opens the page offers to fill now. */
+/** Whether a fill sent now would be after the last slot that opens at the requested price. */
+function pastOpenWindow(s: State, c: ChainAccount, view: Pick<MarketView, "fillDelaySlots" | "openWindowSlots">): boolean {
+  return c.requestSlot !== undefined && view.openWindowSlots !== undefined && s.slot > c.requestSlot + BigInt(view.fillDelaySlots ?? 0) + BigInt(view.openWindowSlots);
+}
+
+/** The owner's pending requests the page offers to fill now. */
 export function selfFillTargets(s: State): { account: string; marketId: number }[] {
   return s.positions.filter((p) => selfFillOffer(s, p)).map((p) => ({ account: p.account, marketId: p.marketId }));
 }

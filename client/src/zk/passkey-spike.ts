@@ -6,7 +6,7 @@
  * 1. Does a passkey made for Ringside's RP ID give a real 32-byte WebAuthn PRF output with user verification, at registration or only
  *    on a later get()?
  * 2. Is that output stable (the same input gives the same output) and separate (two inputs give two outputs)?
- * 3. Does a wallet sign a Sign In With Solana text with no nonce and no issued-at time (the layout the wallet way in uses), does it
+ * 3. Does a wallet sign a Sign In With Solana text with a fixed nonce and no issued-at time (the layout the wallet way in uses), does it
  *    sign it the same way twice, and does it refuse the same text when it names another site?
  *
  * The passkey calls are passkey.ts's createPasskey and getPasskeyPrf, so what works here is what works on the private page. The PRF
@@ -229,12 +229,15 @@ export function prfVerdict(steps: SpikeStep[]): PrfVerdict {
 
 const STATEMENT = "Ringside passkey test: checks how this wallet signs. This signature unlocks nothing.";
 
+/** Stands in for a keyring's salt in the text's Nonce line. Not one: no keyring is made with it. */
+export const SIWS_SPIKE_SALT = sha256(new TextEncoder().encode("ringside-spike/siws"));
+
 /**
  * The text a wallet is asked to sign: the wallet way in's text (siws.ts) with its statement line replaced. That line is where the real
  * text says what it unlocks and names the program, so no signature over this one opens a keyring.
  */
 export function siwsText(domain: string, wallet: string): string {
-  const lines = walletKeyText({ owner: new PublicKey(wallet), program: PublicKey.default, cluster: "devnet" }, domain).split("\n");
+  const lines = walletKeyText({ owner: new PublicKey(wallet), program: PublicKey.default, cluster: "devnet" }, domain, SIWS_SPIKE_SALT).split("\n");
   if (!lines[3]?.startsWith("Unlock your Ringside")) throw new Error("the sign-in message layout changed: update the passkey spike");
   lines[3] = STATEMENT;
   return lines.join("\n");
@@ -307,7 +310,7 @@ export function walletVerdict(run: WalletRun): WalletVerdict {
     const e = run.own.find((a) => !a.ok) as Extract<SignAttempt, { ok: false }> | undefined;
     parts.push(e ? `refused the page's own text (${e.code ?? e.name})` : "not tried");
   } else {
-    parts.push("signs a SIWS text with no nonce or time");
+    parts.push("signs a SIWS text with a fixed nonce and no time");
     if (stable === true) parts.push("same signature twice");
     else if (stable === false) parts.push("different signatures each time (no wallet way in)");
     if (checksDomain === "yes") {

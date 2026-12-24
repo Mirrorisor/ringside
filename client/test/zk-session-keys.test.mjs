@@ -408,7 +408,7 @@ test("the page keeps the previous key, and seals the sign-in key, while a tradin
   // The opener comes from the account decoded for the decision, not from a second read.
   assert.match(between("async function manageDropOld(", "function manageCancel("), /session: openerOf\(account\)/);
   assert.doesNotMatch(between("async function manageDropOld(", "function manageCancel("), /sessionOpeners\(/);
-  assert.match(between("async function manageDropOld(", "function manageCancel("), /sessionIsLive\(\)/);
+  assert.match(between("async function manageDropOld(", "function manageCancel("), /sessionIsLive\(at\.connection\)/);
   assert.match(between("async function setupBlocker(", "class SetupBlocked"), /sessionIsLive\(\)/);
   assert.match(between("async function sessionIsLive(", "\n}"), /liveSessions\(/);
 });
@@ -416,7 +416,7 @@ test("the page keeps the previous key, and seals the sign-in key, while a tradin
 test("both guards check for a live session before they read the accounts", () => {
   const before = (body, a, b) => assert.ok(body.indexOf(a) >= 0 && body.indexOf(b) >= 0 && body.indexOf(a) < body.indexOf(b), `${a} comes before ${b}`);
   const drop = between("async function manageDropOld(", "function manageCancel(");
-  before(drop, "sessionIsLive()", "zkAccount.all(");
+  before(drop, "sessionIsLive(at.connection)", "zkAccount.all(");
   before(between("async function setupBlocker(", "class SetupBlocked"), "sessionIsLive()", "accountsOf(");
 });
 

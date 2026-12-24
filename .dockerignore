@@ -11,3 +11,4 @@ docs
 target/*
 !target/idl
 deploy/.env
+deploy/zk-hermes.env
