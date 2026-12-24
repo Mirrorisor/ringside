@@ -38,7 +38,11 @@ const flagOn = (name: string) => /^(1|true|yes|on)$/i.test((process.env[name] ??
 const pilotOn = () => flagOn("VITE_ZK_PILOT");
 // Tool pages (a bench, not part of the app): each is built ONLY with its own flag, ALONE and into its own folder, so no app or pilot build
 // can hold one. The bench (app/bench.html, docs/zk-proving-bench.md) proves test inputs with the pilot page's proving code.
-const TOOL_PAGES = { bench: { flag: "VITE_ZK_BENCH", html: "app/bench.html", outDir: "../dist-bench" } };
+const TOOL_PAGES = {
+  bench: { flag: "VITE_ZK_BENCH", html: "app/bench.html", outDir: "../dist-bench", base: "/" },
+  // Real-device passkey and wallet checks (docs/superpowers/specs/2026-12-14-passkey-spike.md), served under its own path (deploy/Caddyfile).
+  "passkey-spike": { flag: "VITE_PASSKEY_SPIKE", html: "app/passkey-spike.html", outDir: "../dist-spike", base: "/passkey-spike/" },
+};
 function toolPage() {
   const on = Object.entries(TOOL_PAGES).filter(([, t]) => flagOn(t.flag));
   if (!on.length) return null;
@@ -46,6 +50,7 @@ function toolPage() {
   return { name: on[0][0], ...on[0][1] };
 }
 const benchOn = () => toolPage()?.name === "bench";
+const spikeOn = () => toolPage()?.name === "passkey-spike";
 const provingOn = () => pilotOn() || benchOn();
 let outDir = "";
 const pilotEntry = (): Plugin => ({
@@ -60,6 +65,9 @@ const pilotEntry = (): Plugin => ({
       mkdirSync(resolve(outDir, "zk"), { recursive: true });
       for (const name of Object.keys(provingHashes(from))) copyFileSync(resolve(from, name), resolve(outDir, "zk", name));
     }
+    // The passkey spike is served under its own path and its script carries integrity, as the pilot page's does.
+    const spike = resolve(outDir, "passkey-spike.html");
+    if (spikeOn() && outDir && existsSync(spike)) writeFileSync(spike, addSri(readFileSync(spike, "utf8"), (u) => readFileSync(resolve(outDir, u.replace(/^\/passkey-spike\//, "")))));
     // Page hardening (passkey plan): the pilot page's own scripts and styles carry subresource integrity; another origin's script fails the build.
     const page = resolve(outDir, "private.html");
     if (pilotOn() && outDir && existsSync(page)) writeFileSync(page, addSri(readFileSync(page, "utf8"), (u) => readFileSync(resolve(outDir, u.replace(/^\.?\//, "")))));
@@ -90,6 +98,7 @@ const inputs = (): Record<string, string> => {
 export default defineConfig({
   plugins: [paperOnlyEntry(), pilotEntry()],
   root: "app",
+  base: toolPage()?.base ?? "/",
   // WALLET_DEPS: a separate npm install (dir holding node_modules/) used when @solana-mobile/wallet-standard-mobile or lightweight-charts is not in client/node_modules.
   resolve: { preserveSymlinks: true, alias: process.env.WALLET_DEPS ? {
     "@solana-mobile/wallet-standard-mobile": `${process.env.WALLET_DEPS}/node_modules/@solana-mobile/wallet-standard-mobile/lib/esm/index.browser.js`,

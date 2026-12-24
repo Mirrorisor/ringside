@@ -717,7 +717,8 @@ test("the old pilot build is served at /private-old/ with its own proving files,
   const block = /handle_path \/private-old\/\* \{[\s\S]*?\n\t\}/.exec(c)?.[0] ?? "";
   assert.match(block, /root \* \/srv\/zk-pilot-old/);
   assert.match(block, /rewrite \/ \/private\.html/);
-  const csp = c.split("\n").filter((l) => l.includes("header >Content-Security-Policy"));
+  // The pilot pages' policies are the ones that allow WebAssembly (the passkey spike's route has its own, stricter one).
+  const csp = c.split("\n").filter((l) => l.includes("header >Content-Security-Policy") && l.includes("'wasm-unsafe-eval'"));
   assert.equal(csp.length, 2);
   assert.equal(csp[0].trim(), csp[1].trim(), "the same policy for both pages");
   assert.match(c, /handle \/zk-pilot-old\/\* \{\s*respond 404\s*\}/);

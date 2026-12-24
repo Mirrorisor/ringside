@@ -72,6 +72,8 @@ services:
       - /opt/ringside/zk-pilot:/srv/zk-pilot:ro
       # The previous pilot build at /private-old/, only while positions on an older program drain (docs/zk-bls12381-cutover.md, path B).
       - /opt/ringside/zk-pilot-old:/srv/zk-pilot-old:ro
+      # Passkey spike (optional, throwaway): the spike build copied here. Absent or empty changes nothing (see the Caddyfile).
+      - /opt/ringside/passkey-spike:/srv/passkey-spike:ro
     depends_on:
       - social
     read_only: true
