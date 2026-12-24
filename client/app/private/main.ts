@@ -9,7 +9,7 @@ import { Connection, PublicKey, SendTransactionError, Transaction, TransactionMe
 import { createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync, unpackAccount } from "@solana/spl-token";
 import {
   signInMessageV2, viewKeyFingerprint, deriveKeys, newOpening, positionOpening, sealShare, viewPublicKey, openWitness, refreshWitness, settleWitness, prove, terminateProver,
-  findKeySet, sessionKeySets, sessionOpeners, openersOrLast, type SessionOpener, liveSessions, SESSION_LIVE_COPY, legacySeed, openShareAny, payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, settleAndCloseIx, closeAccountIx, parsePriorityFee, fillOpenIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
+  findKeySet, sessionKeySets, sessionOpeners, openersOrLast, openerFor, type AccountOpener, liveSessions, SESSION_LIVE_COPY, legacySeed, openShareAny, payout, rangeAround, accruedFundingIndex, bandNear, rangeOnGrid, openOk, zkProgram, marketPda, accountPda, requestOpenIx, refreshIx, requestCloseIx, settleIx, settleAndCloseIx, closeAccountIx, parsePriorityFee, fillOpenIx, withdrawClaimIx, claimPda, proofOfIdl, proofOutdated, type ZkProgram, type ProverFiles, type Circuit,
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
@@ -147,7 +147,7 @@ let keySets: { keys: KeyMaterial; memo: MemoKey }[] = [];
 const keyFor = new Map<string, number>();
 // A position a session opened has keys of its own, derived from one of those sets and the session's address (sessionkeys.ts).
 const sessionKeysFor = new Map<string, KeyMaterial>();
-let lastOpeners = new Map<string, SessionOpener>(); // kept for a scan whose lookup fails
+let lastOpeners = new Map<string, AccountOpener>(); // kept for a scan whose lookup fails
 /** The keys of the set that opened this position (the current set for anything not scanned yet). */
 const keysOf = (account: string | PublicKey): KeyMaterial => sessionKeysFor.get(String(account)) ?? keySets[keyFor.get(typeof account === "string" ? account : account.toBase58()) ?? 0]?.keys ?? signedIn();
 // Migration only: the legacy seed of this wallet's sign-in, held in memory from a wallet sign-in until it is sealed into a keyring or the wallet disconnects.
@@ -368,7 +368,7 @@ async function scan(): Promise<{ entries: ScanEntry[]; sessionsUnread: boolean }
       return o !== "foreign";
     });
     // For an account a session opened, the keys that session was given come first.
-    const session = openers.get(k);
+    const session = openerFor(openers, k, account.createdSlot);
     const own = session ? sessionKeySets(keySets, session) : [];
     const bySession = session ? await among(own, "s") : null;
     const found = bySession ?? await among(keySets, "");
@@ -1307,7 +1307,7 @@ async function manageDropOld() {
     const openers = await sessionOpeners(chainSetup().connection, programId!, external!.owner);
     if (!same()) return;
     const out = dropPrevious(kctx(), keyringData!, unlocked!, countOpenedByPrevious(keySets, mine.map(({ publicKey, account }: any) => // eslint-disable-line @typescript-eslint/no-explicit-any
-      ({ account: publicKey, status: Object.keys(account.status)[0], memo: Uint8Array.from(account.memo), session: openers.get(publicKey.toBase58()) }))));
+      ({ account: publicKey, status: Object.keys(account.status)[0], memo: Uint8Array.from(account.memo), session: openerFor(openers, publicKey.toBase58(), account.createdSlot) }))));
     await sendChange(await setKeyringSecretsIx(chainSetup().program, { owner: external!.owner, expectedVersion: out.expectedVersion, secrets: out.secrets }),
       out.expectedVersion, (now) => sameBytes(now.secrets, out.secrets), MANAGE_COPY.unsure);
     if (!same()) return;

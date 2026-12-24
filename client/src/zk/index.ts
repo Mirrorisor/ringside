@@ -47,6 +47,6 @@ export {
 } from "./filltarget.js";
 export type { ExtView, MarkEntry, OpenTarget, GraceClock, PythUpdateInfo, HermesHistory, HermesUpdate, PythTarget, PostAndRun } from "./filltarget.js";
 export {
-  SESSION_KEYS_LABEL, SESSION_LIVE_COPY, deriveSessionKeys, sessionAddress, newSessionGrant, sessionGrantKeys, sessionKeySets, readOpener,
+  SESSION_KEYS_LABEL, SESSION_LIVE_COPY, deriveSessionKeys, sessionAddress, newSessionGrant, sessionGrantKeys, sessionKeySets, readOpener, openerFor, type AccountOpener,
   sessionOpeners, openersOrLast, liveSessions, type SessionOpener,
 } from "./sessionkeys.js";
