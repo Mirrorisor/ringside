@@ -52,7 +52,9 @@ const startOfDay = (t: number) => { const d = new Date(t); d.setHours(0, 0, 0, 0
 
 export type ManagePanel =
   | { view: "list"; busy: string | null; error: string | null; notice: string | null; confirm: { kind: EnvelopeKind; idHex: string; warn: boolean } | null }
-  | { view: "new-code"; step: "show" | "type-back"; typeBackGroup: number; busy: string | null; error: string | null };
+  | { view: "new-code"; step: "show" | "type-back"; typeBackGroup: number; busy: string | null; error: string | null }
+  /** Replacing the keys (rekey.ts): the ways in to keep, the new code, the type-back. `sealed` once the bytes to send are fixed. */
+  | { view: "rekey"; step: "ways" | "show" | "type-back"; typeBackGroup: number; busy: string | null; error: string | null; sealed: boolean };
 
 export type ManageEvent =
   | { type: "busy"; label: string }
@@ -63,7 +65,12 @@ export type ManageEvent =
   | { type: "cancel" }
   | { type: "new-code"; typeBackGroup: number }
   | { type: "code-saved" }
-  | { type: "back-to-code" };
+  | { type: "back-to-code" }
+  | { type: "rekey"; typeBackGroup: number }
+  | { type: "rekey-code" }
+  | { type: "back-to-ways" }
+  | { type: "sealed" }
+  | { type: "idle" };
 
 export const initialManage: ManagePanel = { view: "list", busy: null, error: null, notice: null, confirm: null };
 
@@ -76,8 +83,14 @@ export function reduceManage(p: ManagePanel, e: ManageEvent): ManagePanel {
     case "ask-remove": return p.view === "list" && !p.busy ? { ...p, confirm: { kind: e.kind, idHex: e.idHex, warn: e.warn }, error: null, notice: null } : p;
     case "cancel": return p.busy ? p : initialManage;
     case "new-code": return p.view === "list" && !p.busy ? { view: "new-code", step: "show", typeBackGroup: e.typeBackGroup, busy: null, error: null } : p;
-    case "code-saved": return p.view === "new-code" && p.step === "show" ? { ...p, step: "type-back", error: null } : p;
-    case "back-to-code": return p.view === "new-code" && p.step === "type-back" && !p.busy ? { ...p, step: "show", error: null } : p;
+    case "code-saved": return p.view !== "list" && p.step === "show" ? { ...p, step: "type-back", error: null } : p;
+    case "back-to-code": return p.view !== "list" && p.step === "type-back" && !p.busy ? { ...p, step: "show", error: null } : p;
+    // Also from a busy list: the checks before a rekey run there.
+    case "rekey": return p.view === "list" ? { view: "rekey", step: "ways", typeBackGroup: e.typeBackGroup, busy: null, error: null, sealed: false } : p;
+    case "rekey-code": return p.view === "rekey" && p.step === "ways" && !p.busy ? { ...p, step: "show", error: null } : p;
+    case "back-to-ways": return p.view === "rekey" && p.step === "show" && !p.busy && !p.sealed ? { ...p, step: "ways", error: null } : p;
+    case "sealed": return p.view === "rekey" ? { ...p, sealed: true } : p;
+    case "idle": return { ...p, busy: null };
   }
 }
 
@@ -122,4 +135,25 @@ export const MANAGE_COPY = {
   unsureCode: "We can't tell yet whether your new code was saved: the network didn't confirm it. Keep the new code and your old one. Try again in a minute.",
   unsurePasskey: "We can't tell yet whether the new passkey was added: the network didn't confirm it. Keep it, and reload in a minute to check.",
   codeNotSaved: "The new code was not saved. Your old code is still the one this page takes.",
+  rekeyTitle: "Replace my keys",
+  rekeyOffer: "Think a device, your recovery code or a wallet signature leaked? Replace your keys: new positions get a new trading key, you get a new recovery code, and each way in you keep is sealed again. Your old code and the ways in you leave out won't open the new keys.",
+  rekeyLimits: "It does not fix what already happened: whoever had your old keys can still read positions opened under them, open or closed. And it doesn't help if your wallet itself is compromised; then use a new wallet.",
+  rekeyChecking: "Checking the chain…",
+  rekeyWaysBody: "Keep the ways in you still trust: tap each passkey you keep, one at a time. To add a new device, cancel and add its passkey first.",
+  rekeyPasskeys: "Passkeys kept: {done} of {total}.",
+  rekeyTap: "Tap a passkey to keep",
+  rekeyWallet: "Keep my wallet signature",
+  rekeyWalletWarn: "Your wallet's signature is the same every time. If someone else may have got it, don't keep it: they could open your new keys with it.",
+  rekeyWalletKept: "Your wallet signature will be a way in.",
+  rekeyWalletDrop: "Don't keep it",
+  rekeyNext: "Show my new recovery code",
+  rekeyCodeBody: "Write it down or save it in your password manager. It takes effect only once it is saved on chain: until this page says your keys are replaced, keep your old code too.",
+  rekeySave: "Sign and replace",
+  rekeyDone: "Your keys are replaced. Use the new recovery code from now on. Positions opened before still use your previous key: manage them here as usual, and press Remove the old key once none is left. Whoever had your old keys can still read them.",
+  rekeyUnsure: "We can't tell yet whether your keys were replaced: the network didn't confirm it. Keep the new code and your old one, and try again in a minute. If you reload, either your passkey or one of the two codes unlocks.",
+  rekeyNotSaved: "Your keys were not replaced. Your old recovery code and ways in work as before; the new code is not in use.",
+  rekeyElsewhere: "This wallet's keyring was changed elsewhere while you were replacing your keys, so your keys were not replaced by this tab and its new code is not in use. Reload the page, unlock and start again.",
+  rekeyHasPrevious: "Your keyring still holds a previous key for positions opened before. Close those positions, press Remove the old key, then replace your keys.",
+  rekeyPending: "An earlier change to your keyring isn't confirmed yet, so your keys weren't touched. Try again in a minute.",
+  dropOldBodyRotated: "No position uses your previous key any more, so you can take it out of your keyring. That does not lock out anyone who already has it: they can still read positions opened with it. Shares and theses sealed with the old key can no longer be opened or proven from this keyring.",
 } as const;

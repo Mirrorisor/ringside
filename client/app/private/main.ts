@@ -41,7 +41,8 @@ import {
   unlockWithPasskey, unlockWithRecoveryCode, lock, recordUse, passkeyEnvelopeId,
   addPasskey, countOpenedByPrevious, startNewRecoveryCode, confirmNewRecoveryCode, newRecoveryEnvelope, checkRemoval, dropPrevious, readLastUse,
   addWalletWayIn, unlockWithWallet, canGoPasskeyOnly, isSiwsDomain, type SignMessage,
-  putKeyringEnvelopeIx, removeKeyringEnvelopeIx, setKeyringSecretsIx, ENVELOPE_KIND_BYTE, MAX_ENVELOPES, parseEnvelope, UNLOCK_ERROR_COPY, type NewCodeDraft, type EnvelopeKind, PasskeyError, SetupError, UnlockError, SETUP_ERROR_COPY, MEMO_KEY_V1,
+  putKeyringEnvelopeIx, removeKeyringEnvelopeIx, setKeyringSecretsIx, rekeyKeyringIx, ENVELOPE_KIND_BYTE,
+  startRekey, rekeyPasskey, rekeyWallet, dropRekeyWallet, rekeyProgress, sealRekey, wipeRekey, type RekeyDraft, type SealedRekey, type RekeyProgress, MAX_ENVELOPES, parseEnvelope, UNLOCK_ERROR_COPY, type NewCodeDraft, type EnvelopeKind, PasskeyError, SetupError, UnlockError, SETUP_ERROR_COPY, MEMO_KEY_V1,
   type KeyringAccount, type SetupDraft, type SetupResult, type Unlocked, type MemoKeyVersion, type StorageLike, type MemoKey, type ZkKeys,
 } from "../../src/zk/index";
 import { initialKeyringPanel, passkeyGate, passkeySetupsOn, reduceKeyring, walletSignInAllowed, KEYRING_COPY, type KeyringEvent, type KeyringPanel } from "../../src/zk/page/keyring";
@@ -145,6 +146,9 @@ let memoVersion: MemoKeyVersion = MEMO_KEY_V1;
 // wallet sign-in key, which still opens, refreshes and settles the positions opened before. `keyFor` is which set opened each account.
 let keySets: { keys: KeyMaterial; memo: MemoKey }[] = [];
 const keyFor = new Map<string, number>();
+// Counts key sets taken (adoptKeySets). A scan that started under an earlier one must not write what it found: after a
+// rekey the same index names another key.
+let keyGeneration = 0;
 // A position a session opened has keys of its own, derived from one of those sets and the session's address (sessionkeys.ts).
 const sessionKeysFor = new Map<string, KeyMaterial>();
 let lastOpeners = new Map<string, SessionOpener>(); // kept for a scan whose lookup fails
@@ -183,10 +187,17 @@ let newCodeEnvelope: Uint8Array | null = null;
 type Pending = { fate: Fate; expectedVersion: bigint | null; applied: (k: KeyringAccount) => boolean };
 let pendingCode: Pending | null = null;
 let pendingSetup: Pending | null = null;
+// Replacing the keys (rekey.ts), memory only: what is being put together, the bytes once sealed (a retry sends the same ones)
+// and a send of them that may be live. `pendingChange` is a way-in change sent from this tab whose result isn't known.
+let rekeyDraft: RekeyDraft | null = null;
+let rekeySealed: SealedRekey | null = null;
+let pendingRekey: Pending | null = null;
+let pendingChange: Pending | null = null;
+function wipeRekeyDraft() { if (rekeyDraft) wipeRekey(rekeyDraft); rekeyDraft = null; rekeySealed = null; pendingRekey = null; }
 const mdispatch = (e: ManageEvent) => { manage = reduceManage(manage, e); paint(); };
 /** Positions this wallet still has on the key from wallet sign-in (any status: a closed one still needs it to settle). */
 const oldKeyCount = () => state.positions.filter((p) => p.oldKey).length;
-function keyringView(): { panel: KeyringPanel; code: string | null; manage: { panel: ManagePanel; ways: WayIn[]; canDropOld: boolean; canAddWallet: boolean; passkeyOnly: boolean; code: string | null } | null } {
+function keyringView(): { panel: KeyringPanel; code: string | null; manage: { panel: ManagePanel; ways: WayIn[]; canDropOld: boolean; rotated: boolean; canAddWallet: boolean; canKeepWallet: boolean; passkeyOnly: boolean; code: string | null; rekey: RekeyProgress | null } | null } {
   const showing = keyringPanel.mode === "setup" && keyringPanel.setup.step === "show-code";
   const open = keyringPanel.mode === "unlocked" || (keyringPanel.mode === "setup" && keyringPanel.setup.step === "done");
   const used = storage();
@@ -194,9 +205,13 @@ function keyringView(): { panel: KeyringPanel; code: string | null; manage: { pa
     panel: manage,
     ways: listWaysIn(keyringData.envelopes, used ? readLastUse(used, kctx()) : {}),
     canDropOld: unlocked.payload.prev !== null && state.step === "ready" && oldKeyCount() === 0,
+    rotated: unlocked.payload.prev?.kind === "v2-root",
+    canKeepWallet: walletWayInSite,
+    rekey: manage.view === "rekey" && rekeyDraft ? rekeyProgress(rekeyDraft) : null,
     canAddWallet: walletWayInSite && !unlockOrder(keyringData.envelopes).includes("wallet"),
     passkeyOnly: canGoPasskeyOnly(keyringData.envelopes),
-    code: manage.view === "new-code" && manage.step === "show" && newCode ? newCode.code : null,
+    code: manage.view === "new-code" && manage.step === "show" && newCode ? newCode.code
+      : manage.view === "rekey" && manage.step === "show" && rekeyDraft ? rekeyDraft.code.code : null,
   } : null;
   return { panel: keyringPanel, code: showing && setupDraft ? setupDraft.recovery.code : null, manage: m };
 }
@@ -324,6 +339,7 @@ async function scan(): Promise<{ entries: ScanEntry[]; sessionsUnread: boolean }
   const ids = new Map<string, number>(state.markets.map((m) => [marketKey(m.id).toBase58(), m.id] as const));
   const all = await (p.account as any).zkAccount.all([{ memcmp: { offset: 8 + 32, bytes: external!.owner.toBase58() } }]);
   const out: ScanEntry[] = [];
+  const generation = keyGeneration;
   const { openers, unread } = await openersOrLast(() => sessionOpeners(chainSetup().connection, programId!, external!.owner), lastOpeners);
   lastOpeners = openers;
   for (const { publicKey, account } of all as { publicKey: PublicKey; account: any }[]) {
@@ -361,7 +377,7 @@ async function scan(): Promise<{ entries: ScanEntry[]; sessionsUnread: boolean }
     // The first key set whose memo key opens the memo and whose keys made the on-chain commitment; a memo that decrypts but
     // matches neither commitment is not a position these keys made.
     const among = (sets: typeof keySets, tag: string) => findKeySet(sets, publicKey, bytes, async (ks, memo) => {
-      const ck = `${tag}${sets.findIndex((x) => x.keys === ks)}:${k}`;
+      const ck = `${generation}:${tag}${sets.findIndex((x) => x.keys === ks)}:${k}`;
       if (!openings.has(ck)) openings.set(ck, await classifyOpening(ks, publicKey, memo, bytes, Uint8Array.from(account.commitment)));
       const o = openings.get(ck)!;
       preUpgrade = o === "preUpgrade";
@@ -372,6 +388,7 @@ async function scan(): Promise<{ entries: ScanEntry[]; sessionsUnread: boolean }
     const own = session ? sessionKeySets(keySets, session) : [];
     const bySession = session ? await among(own, "s") : null;
     const found = bySession ?? await among(keySets, "");
+    if (generation !== keyGeneration) return scan();
     if (bySession) sessionKeysFor.set(k, own[bySession.index].keys); else sessionKeysFor.delete(k);
     if (found) keyFor.set(k, found.index); else keyFor.delete(k);
     out.push({ chain, memo: found?.plain ?? null, preUpgrade: !!found && preUpgrade, marketId, oldKey: (found?.index ?? 0) > 0 });
@@ -1163,8 +1180,10 @@ async function changed(same: () => boolean) {
 async function sendChange(ixs: TransactionInstruction[], expectedVersion: bigint, applied: (k: KeyringAccount) => boolean, unsure: string): Promise<void> {
   try { await send(ixs); }
   catch (e) {
-    const out = await outcomeOf({ fate: sendFate(e), expectedVersion, applied });
+    const pending: Pending = { fate: sendFate(e), expectedVersion, applied };
+    const out = await outcomeOf(pending);
     if (out === "landed") return;
+    if (out === "unknown") pendingChange = pending;
     throw out === "unknown" ? new Error(unsure) : e;
   }
 }
@@ -1321,9 +1340,140 @@ async function manageDropOld() {
   } catch (e) { if (same()) mdispatch({ type: "failed", message: keyMsg(e) }); }
 }
 
+// ---- replacing the keys: a new root, keyring key, salt and code, each kept way in sealed again, one rekey_keyring ----------
+/**
+ * Why the keys may not be replaced now, on the chain as read now; else the keyring. Another change must be resolved first,
+ * and no trading session may be live (it can still open with the current key). Sessions first, accounts second.
+ */
+async function rekeyGuard(same: () => boolean): Promise<KeyringAccount> {
+  if (pendingChange) {
+    if ((await outcomeOf(pendingChange)) === "unknown") throw new Error(MANAGE_COPY.rekeyPending);
+    pendingChange = null;
+  }
+  if (await sessionIsLive()) throw new Error(SESSION_LIVE_COPY);
+  return freshKeyring(same);
+}
+
+async function manageRekey() {
+  if (!canManage() || manage.view !== "list") return;
+  const same = sameSession();
+  mdispatch({ type: "busy", label: MANAGE_COPY.rekeyChecking });
+  try {
+    const k = await rekeyGuard(same);
+    wipeRekeyDraft();
+    rekeyDraft = startRekey(kctx(), k, unlocked!);
+    mdispatch({ type: "rekey", typeBackGroup: rekeyDraft.code.typeBackGroup });
+  } catch (e) {
+    if (same()) mdispatch({ type: "failed", message: e instanceof UnlockError && e.code === "has-previous" ? MANAGE_COPY.rekeyHasPrevious : keyMsg(e) });
+  }
+}
+
+/** One step that keeps a way in (a passkey tap, or the wallet's two signatures). */
+async function rekeyKeep(label: string, keep: (d: RekeyDraft) => Promise<void>) {
+  if (!canManage() || manage.view !== "rekey" || manage.step !== "ways" || !rekeyDraft) return;
+  const draft = rekeyDraft, same = sameSession();
+  mdispatch({ type: "busy", label });
+  try {
+    await keep(draft);
+    if (same() && rekeyDraft === draft) mdispatch({ type: "idle" });
+  } catch (e) { if (same() && rekeyDraft === draft) mdispatch({ type: "failed", message: keyMsg(e) }); }
+}
+const manageRekeyPasskey = () => rekeyKeep(MANAGE_COPY.addPasskeyBusy, (d) => rekeyPasskey(kctx(), d, { rpId }));
+const manageRekeyWallet = () => (walletWayInSite ? rekeyKeep(MANAGE_COPY.addWalletBusy, (d) => rekeyWallet(kctx(), d, { domain: location.host, signMessage: walletSigner() })) : undefined);
+function manageRekeyDropWallet() {
+  if (!canManage() || manage.view !== "rekey" || manage.step !== "ways" || !rekeyDraft) return;
+  dropRekeyWallet(rekeyDraft);
+  paint();
+}
+function manageRekeyNext() {
+  if (rekeyDraft && rekeyProgress(rekeyDraft).enough) mdispatch({ type: "rekey-code" });
+}
+
+/** The new keys are on chain: take them, from the bytes that were sent, and read the positions again. */
+async function rekeyDone(s: SealedRekey, same: () => boolean) {
+  const old = unlocked!;
+  const sent = { version: s.expectedVersion + 1n, salt: s.salt, secrets: s.secrets, envelopes: s.envelopes };
+  unlocked = unlockWithRecoveryCode(kctx(), sent, s.code);
+  if (keyringData) keyringData = { ...keyringData, ...sent };
+  adoptKeySets(unlocked.keySets, null, unlocked.secretsSeen);
+  lock(old);
+  wipeRekeyDraft();
+  mdispatch({ type: "done", notice: MANAGE_COPY.rekeyDone });
+  await changed(same);
+  if (!same()) return;
+  try {
+    await readMarkets();
+    dispatch({ type: "scanned", ...await scan() });
+  } catch (e) { dispatch({ type: "error", message: msg(e) }); }
+}
+
+/** Checks the four typed characters, seals once, then has the wallet sign rekey_keyring for the version that was read. */
+async function manageRekeySave(typed: string) {
+  if (!canManage() || manage.view !== "rekey" || manage.step !== "type-back" || !rekeyDraft) return;
+  const draft = rekeyDraft, same = sameSession();
+  const current = () => same() && rekeyDraft === draft;
+  if (!rekeySealed) {
+    if (!confirmNewRecoveryCode(draft.code, typed).ok) { mdispatch({ type: "failed", message: SETUP_ERROR_COPY["type-back"] }); return; }
+    try { rekeySealed = sealRekey(kctx(), draft); }
+    catch (e) { mdispatch({ type: "failed", message: keyMsg(e) }); return; }
+    mdispatch({ type: "sealed" });
+  }
+  const s = rekeySealed;
+  // The salt is new with every rekey, so the keyring holds it exactly when this one landed.
+  const applied = (k: KeyringAccount) => sameBytes(k.salt, s.salt);
+  const check = async () => { if ((await rekeyGuard(same)).version !== s.expectedVersion) throw new UnlockError("keyring-changed"); };
+  mdispatch({ type: "busy", label: MANAGE_COPY.signing });
+  try {
+    let sending = false;
+    try {
+      if (pendingRekey && (await outcomeOf(pendingRekey)) === "landed") { if (current()) await rekeyDone(s, same); return; }
+      await check();
+      if (!current()) return;
+      sending = true;
+      await send(await rekeyKeyringIx(chainSetup().program, { owner: external!.owner, expectedVersion: s.expectedVersion, salt: s.salt, secrets: s.secrets, envelopes: s.envelopes }), check);
+    } catch (e) {
+      if (!current()) return;
+      if (sending) {
+        const pending: Pending = { fate: sendFate(e), expectedVersion: s.expectedVersion, applied };
+        const out = await outcomeOf(pending);
+        if (out !== "not-landed") pendingRekey = pending; // "landed" is read once more below
+      }
+      // What may be said about the new code is decided by any send of it that could still be live.
+      if (pendingRekey) {
+        const out = await outcomeOf(pendingRekey);
+        if (!current()) return;
+        if (out === "landed") { await rekeyDone(s, same); return; }
+        if (out === "unknown") throw new Error(MANAGE_COPY.rekeyUnsure);
+        pendingRekey = null;
+      }
+      throw e instanceof UnlockError && e.code === "keyring-changed" ? new Error(MANAGE_COPY.rekeyElsewhere) : e;
+    }
+    if (current()) await rekeyDone(s, same);
+  } catch (e) { if (current()) mdispatch({ type: "failed", message: keyMsg(e) }); }
+}
+
+/** Leaving the rekey. A new code whose save may have landed is only dropped once the chain shows it didn't. */
+async function manageCancelRekey() {
+  if (!pendingRekey) {
+    // Once the new code was shown it may be written down: say that it is not in use.
+    const shown = manage.view === "rekey" && manage.step !== "ways";
+    wipeRekeyDraft();
+    mdispatch(shown ? { type: "done", notice: MANAGE_COPY.rekeyNotSaved } : { type: "cancel" });
+    return;
+  }
+  const draft = rekeyDraft, s = rekeySealed!, same = sameSession();
+  mdispatch({ type: "busy", label: MANAGE_COPY.rekeyChecking });
+  const out = await outcomeOf(pendingRekey);
+  if (!same() || rekeyDraft !== draft) return;
+  if (out === "landed") await rekeyDone(s, same);
+  else if (out === "unknown") mdispatch({ type: "failed", message: MANAGE_COPY.rekeyUnsure });
+  else { wipeRekeyDraft(); mdispatch({ type: "done", notice: MANAGE_COPY.rekeyNotSaved }); }
+}
+
 function manageCancel() {
   if (manage.busy) return;
   if (manage.view === "new-code") { void manageCancelCode(); return; }
+  if (manage.view === "rekey") { void manageCancelRekey(); return; }
   mdispatch({ type: "cancel" });
 }
 
@@ -1336,6 +1486,7 @@ function adoptKeySets(sets: { keys: ZkKeys; memo: MemoKey }[], seed: Uint8Array 
   keySets = sets.map((x) => (seed && x.memo.keyVersion === MEMO_KEY_V1 ? { ...x, keys: Object.assign(x.keys, { legacyMasterSecret: legacyMasterFromSeed(seed) }) } : x));
   keys = keySets[0].keys;
   memoVersion = keySets[0].memo.keyVersion;
+  keyGeneration++;
   keyFor.clear(); sessionKeysFor.clear(); openings.clear();
   // The view key is now the new key's: publish it again.
   viewKeys.reset(); sdispatch({ type: "viewing", status: "unknown", error: null });
@@ -1391,7 +1542,7 @@ function disconnect() {
   if (unlocked) lock(unlocked);
   if (setupDraft) wipeSetup(setupDraft);
   unlocked = null; setupDraft = null; setupResult = null; keyringData = null; memoVersion = MEMO_KEY_V1; keyringPanel = initialKeyringPanel;
-  dropLegacy(); keySets = []; keyFor.clear(); sessionKeysFor.clear(); wipeNewCode(); manage = initialManage;
+  dropLegacy(); keySets = []; keyFor.clear(); sessionKeysFor.clear(); wipeNewCode(); wipeRekeyDraft(); pendingChange = null; manage = initialManage;
   session++; keysFor = null; pendingSetup = null;
   external = null; keys = null; program = null; connection = null; walletLabel = ""; viewKeys.reset();
   openings.clear(); refundChecks.clear(); fileCache.clear(); tried.clear();
@@ -1430,6 +1581,13 @@ const handlers = {
     manageRemove: () => void manageRemove(),
     manageCancel: () => manageCancel(),
     manageDropOld: () => void manageDropOld(),
+    manageRekey: () => void manageRekey(),
+    manageRekeyPasskey: () => void manageRekeyPasskey(),
+    manageRekeyWallet: () => void manageRekeyWallet(),
+    manageRekeyDropWallet: () => manageRekeyDropWallet(),
+    manageRekeyNext: () => manageRekeyNext(),
+    manageBackToWays: () => mdispatch({ type: "back-to-ways" }),
+    manageRekeySave: (text: string) => void manageRekeySave(text),
   },
   /** Only from the "Set up private viewing" button. */
   setupViewing: () => void setupViewing(true),

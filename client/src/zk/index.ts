@@ -36,6 +36,8 @@ export {
   addWalletWayIn, unlockWithWallet, canGoPasskeyOnly,
 } from "./waysin.js";
 export type { KeyringData, Unlocked, UnlockErrorCode, NewCodeDraft, StorageLike, SignMessage } from "./waysin.js";
+export { startRekey, rekeyPasskey, rekeyWallet, dropRekeyWallet, rekeyProgress, sealRekey, wipeRekey } from "./rekey.js";
+export type { RekeyDraft, SealedRekey, RekeyProgress } from "./rekey.js";
 export { walletKeyText, walletKeyMessage, isSiwsDomain } from "./siws.js";
 export { proofOfIdl, proofOutdated } from "./proofid.js";
 export type { ProofId } from "./proofid.js";

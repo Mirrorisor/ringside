@@ -40,7 +40,7 @@ export interface KeyringData { version: bigint; salt: Uint8Array; secrets: Uint8
 
 export type UnlockErrorCode =
   | "not-in-keyring" | "wrong-code" | "code-length" | "code-character" | "code-checksum" | "damaged"
-  | "keyring-full" | "would-lock-out" | "not-found" | "has-previous" | "keyring-changed"
+  | "keyring-full" | "would-lock-out" | "not-found" | "has-previous" | "keyring-changed" | "already-kept" | "rekey-weak"
   | "wallet-none" | "wallet-wrong" | "wallet-unstable" | "wallet-bad-signature" | "wallet-site";
 
 export const UNLOCK_ERROR_COPY: Record<UnlockErrorCode, string> = {
@@ -53,6 +53,8 @@ export const UNLOCK_ERROR_COPY: Record<UnlockErrorCode, string> = {
   "keyring-full": "This wallet already has 6 ways in. Remove one before adding another.",
   "would-lock-out": "Removing this would leave you without a recovery code and one other way in, so it isn't allowed.",
   "not-found": "That way in isn't in this wallet's keyring any more.",
+  "already-kept": "That passkey is already sealed to your new keys. Pick another one, or continue.",
+  "rekey-weak": "Keep at least one passkey or your wallet signature beside the new recovery code.",
   "has-previous": "Close the positions opened with your previous key before changing your key again.",
   "keyring-changed": "This wallet's keyring was changed elsewhere since you unlocked it. Unlock again, then try once more.",
   "wallet-none": "This wallet's keyring has no wallet-signature way in. Use your passkey or your recovery code.",
@@ -181,7 +183,7 @@ function checkedSignature(ctx: KeyringContext, message: Uint8Array, sig: Uint8Ar
  * envelope for putKeyringEnvelopeIx and whether it replaces the one already there (one per keyring, zero id).
  */
 export async function addWalletWayIn(
-  ctx: KeyringContext, k: KeyringData, u: Unlocked, p: { domain: string; signMessage: SignMessage },
+  ctx: KeyringContext, k: KeyringData, u: Pick<Unlocked, "keyringKey" | "payload">, p: { domain: string; signMessage: SignMessage },
 ): Promise<{ envelope: Uint8Array; replaces: boolean }> {
   const message = walletText(ctx, p.domain);
   const replaces = waysIn(k.envelopes).wallet > 0;
@@ -274,8 +276,8 @@ export const ENVELOPE_KIND_BYTE: Record<EnvelopeKind, number> = { passkey: 1, re
 /**
  * A new key for new positions (after a device was exposed, for example): new root, old root carried as previous, sealed
  * under the same keyring key, for setKeyringSecretsIx with `expectedVersion`. Refused while a previous key is still
- * carried. Note that the keyring key itself does not change, so after an exposure use rekey (a fresh keyring, every
- * way in enrolled again) instead; that flow comes with the manage page.
+ * carried. Note that the keyring key itself does not change, so after an exposure use rekey (rekey.ts: a new keyring key
+ * and salt, each kept way in sealed again) instead.
  */
 export function changeKey(ctx: KeyringContext, k: KeyringData, u: Unlocked): { expectedVersion: bigint; secrets: Uint8Array; payload: KeyringPayload } {
   if (u.payload.prev) throw new UnlockError("has-previous");
@@ -300,7 +302,7 @@ export function dropPrevious(
 }
 
 /** Refuses a secrets write when the keyring no longer holds the secrets `u` was opened from. */
-function unchangedSince(k: KeyringData, u: Unlocked): void {
+export function unchangedSince(k: KeyringData, u: Unlocked): void {
   if (!sameBytes(k.secrets, u.secretsSeen)) throw new UnlockError("keyring-changed");
 }
 

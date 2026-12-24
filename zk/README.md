@@ -386,6 +386,19 @@ starts past any version an old tab read. Every call except `init_keyring` (put, 
 `version` the client read and fails with `KeyringStale` otherwise, so a tab working from an old copy cannot overwrite
 newer state.
 
+"Replace my keys" on the pilot page (`client/src/zk/rekey.ts`) is what uses `rekey_keyring`: a new root, keyring key,
+salt and recovery code, with the old root carried as the previous secret so that positions opened before (a session's
+too) keep refreshing, closing and settling. The new salt changes every key-encryption key, so each passkey to keep is
+tapped and a kept wallet signature asked for again; a way in that isn't kept is left out. It is refused while a
+previous secret is still held, while a trading session is live, and while an earlier change sent from the tab is
+unresolved. A wallet with a previous secret removes it first ("Remove the old key", once no position uses it).
+
+It does not take anything back: whoever had the old keys can still read positions opened under them, and the old
+keyring stays in chain history. A wallet signature is the same bytes each time, so keeping that way in lets anyone who
+already has the signature open the new keyring; the page leaves it out unless asked. It doesn't help if the owner
+wallet itself is compromised. With six envelopes the transaction is 992 bytes of 1232 (1044 with a priority fee added
+by the wallet) and uses about 5,000 compute units.
+
 Passkeys belong to the RP ID `app.ringsideperps.com` (`RINGSIDE_PASSKEY_RP_ID` in `client/src/zk/setup.ts`), which can
 never change once anyone has enrolled. Only app.ringsideperps.com and hosts under it can use them; the root site and its
 other subdomains can't. Any page on those hosts can ask a passkey for the secret that opens its envelope, so only

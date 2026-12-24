@@ -118,7 +118,7 @@ test("with passkeys off a keyring is still shown, without the passkey button", (
 test("copy never says a new code or a removal locks out someone who has the old one", () => {
   const all = Object.values(MANAGE_COPY).join(" ");
   assert.doesNotMatch(all, /old (one|code) (no longer works|stops working)|can't unlock your positions|can no longer open your positions/i);
-  for (const k of ["newCodeBody", "codeReplaced", "removeAsk", "removed", "passkeyOnlyBody", "dropOldBody"]) assert.match(MANAGE_COPY[k], /(does not|doesn't|won't) lock out|can still read/i, k);
+  for (const k of ["newCodeBody", "codeReplaced", "removeAsk", "removed", "passkeyOnlyBody", "dropOldBody", "dropOldBodyRotated", "rekeyLimits", "rekeyDone"]) assert.match(MANAGE_COPY[k], /(does not|doesn't|won't) lock out|can still read/i, k);
   for (const c of [MANAGE_COPY.leaked, KEYRING_COPY.leaked]) {
     assert.match(c, /close your open positions/i);
     assert.match(c, /new wallet/i);
