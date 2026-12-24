@@ -315,8 +315,8 @@ export const KEYRING_ACCOUNT_SALT_LEN = 32;
 export const KEYRING_ACCOUNT_SECRETS_LEN = 106;
 export const KEYRING_ACCOUNT_ENVELOPE_LEN = 105;
 export const KEYRING_ACCOUNT_MAX_ENVELOPES = 6;
-/** Discriminator + owner + version + salt + secrets + vec length + six envelopes + bump. */
-export const KEYRING_ACCOUNT_SPACE = 8 + 32 + 8 + 32 + 106 + 4 + 6 * 105 + 1;
+/** Discriminator + owner + version + salt + secrets + vec length + six envelopes + bump + 64 reserved bytes. */
+export const KEYRING_ACCOUNT_SPACE = 8 + 32 + 8 + 32 + 106 + 4 + 6 * 105 + 1 + 64;
 
 /** A keyring account as stored. `envelopes` and `secrets` go straight into keyring.ts's `unlock()`. */
 export interface KeyringAccount {

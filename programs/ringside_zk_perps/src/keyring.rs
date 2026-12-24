@@ -53,6 +53,8 @@ pub struct ZkKeyring {
     #[max_len(6)]
     pub envelopes: Vec<[u8; 105]>,
     pub bump: u8,
+    /// Zeroed; room for later fields without a resize. It follows `bump`, so its offset moves with the number of envelopes.
+    pub _reserved: [u8; 64],
 }
 
 /// The envelope's kind byte and id.
@@ -142,7 +144,22 @@ mod tests {
 
     #[test]
     fn space_is_fixed_for_six_envelopes() {
-        assert_eq!(ZkKeyring::INIT_SPACE, 32 + 8 + 32 + 106 + 4 + 6 * 105 + 1);
+        assert_eq!(ZkKeyring::INIT_SPACE, 32 + 8 + 32 + 106 + 4 + 6 * 105 + 1 + 64);
+    }
+
+    /// The 64 reserved bytes follow the bump, so they move with the number of envelopes and nothing before them does.
+    #[test]
+    fn reserved_bytes_follow_the_bump() {
+        let mut k = ZkKeyring { owner: Pubkey::new_from_array([1; 32]), version: 2, salt: [3; 32], secrets: [4; 106], envelopes: vec![env(ENVELOPE_KIND_RECOVERY, 0)], bump: 5, _reserved: [6; 64] };
+        for n in [1usize, 6] {
+            k.envelopes.resize(n, k.envelopes[0]);
+            let mut raw = Vec::new();
+            k.try_serialize(&mut raw).unwrap();
+            let bump = 8 + 32 + 8 + 32 + 106 + 4 + n * KEYRING_ENVELOPE_LEN;
+            assert_eq!(raw.len(), bump + 1 + 64);
+            assert_eq!(raw[bump], 5);
+            assert!(raw[bump + 1..].iter().all(|b| *b == 6));
+        }
     }
 
     #[test]

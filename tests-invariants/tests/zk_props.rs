@@ -298,7 +298,7 @@ proptest! {
         prop_assert_eq!(serialized(&back), raw);
     }
 
-    /// ZkAccount and ZkMarket keep the sizes the client and keeper decode (8 + 555 and 8 + 385) for any field values. The proof
+    /// ZkAccount and ZkMarket keep the sizes the client and keeper decode (8 + 555 and 8 + 449) for any field values. The proof
     /// version is byte 435, right after the fields the first devnet program id had, then the key fingerprint, the opener and the creation slot; the
     /// last 71 bytes stay zero.
     #[test]
@@ -323,7 +323,7 @@ proptest! {
         let mut m: ZkMarket = zeroed();
         (m.funding_index, m.mark_q64, m.mark_slot) = (idx, hi, seq);
         let raw = serialized(&m);
-        prop_assert_eq!(raw.len(), 8 + 385);
+        prop_assert_eq!(raw.len(), 8 + 449);
         prop_assert_eq!(serialized(&ZkMarket::try_deserialize(&mut &raw[..]).unwrap()), raw);
     }
 }

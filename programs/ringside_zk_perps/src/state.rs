@@ -286,6 +286,8 @@ pub struct ZkMarket {
     /// While false only the authority may move LP capital.
     pub public_lp: bool,
     pub bump: u8,
+    /// Zeroed; room for later fields without a resize.
+    pub _reserved: [u8; 64],
 }
 
 impl ZkMarket {
@@ -1701,10 +1703,17 @@ mod tests {
         assert_eq!(zk_code(l.check(&m, a, slot, true).unwrap_err()), bad, "graduated market without its pool");
     }
 
-    /// `ZkMarket` is 8 + 385 bytes with no spare field.
+    /// `ZkMarket` is 8 + 449 bytes: its fields, then 64 reserved bytes from account byte 393.
     #[test]
-    fn zk_market_layout_is_pinned_to_the_live_devnet_size() {
-        assert_eq!(ZkMarket::INIT_SPACE, 385);
+    fn zk_market_layout_is_pinned() {
+        assert_eq!(ZkMarket::INIT_SPACE, 449);
+        let mut m: ZkMarket = AccountDeserialize::try_deserialize_unchecked(&mut &[&[0u8; 8][..], &[0u8; 449]].concat()[..]).unwrap();
+        (m.bump, m._reserved) = (1, [2; 64]);
+        let mut raw = Vec::new();
+        m.try_serialize(&mut raw).unwrap();
+        assert_eq!(raw.len(), 457);
+        assert_eq!(raw[392], 1, "the bump keeps its byte");
+        assert!(raw[393..].iter().all(|b| *b == 2));
     }
 
     /// `ZkAccount` is 8 + 555 bytes: the position's fields, the proof version and key fingerprint, the opener, the account's creation
