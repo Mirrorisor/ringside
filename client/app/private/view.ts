@@ -1,6 +1,6 @@
 /** DOM for the pilot page. Pure rendering of a State; every action goes through `Handlers`. No secrets are ever passed in. */
 import { COPY, durationText, fmtUsdc, graceText, shortAddr, statusLabel, LATE_OPEN_LABEL, FILL_PRICE_NOTE, SELF_FILL_NOTE, SELF_FILL_BUTTON, refundWaitingText, REFUND_WAITING_NOTE } from "./copy";
-import { claimRows, selfFillOffer, lateClaim, leverageCap, marketListed, marketsLoaded, openOffered, openPreview, positionsByMarket, positionView, watchtowerWarning, preUpgradeView, outdatedView, SESSIONS_UNREAD_COPY, type OutdatedView, type PositionView, type PreUpgradeView, type State } from "./state";
+import { claimRows, selfFillOffer, lateClaim, leverageCap, marketListed, marketsLoaded, openOffered, openPreview, openRefusal, positionsByMarket, positionView, watchtowerWarning, preUpgradeView, outdatedView, SESSIONS_UNREAD_COPY, type OutdatedView, type PositionView, type PreUpgradeView, type State } from "./state";
 import { isMemecoinMarket, privacyLine } from "../../src/zk/page/markets";
 import { isPublic, myPublic, parseThesisForm, sharedFingerprint, sharedWith, type FeedPosition, type FeedThesis, type SocialState } from "../../src/zk/page/social";
 import { KEYRING_COPY, walletSignInAllowed, type KeyringPanel } from "../../src/zk/page/keyring";
@@ -153,20 +153,20 @@ export function mount(root: HTMLElement, watchtowerConfigured = false) {
         h("p", { class: "muted" }, COPY.admin)),
     ]);
 
-    paint("keyring", JSON.stringify([kr.panel, kr.code, kr.manage ?? null, s.step, marketsLoaded(s)]), () => (s.step === "program-mismatch" ? [] : keyringCard(kr, hd, s.step === "needs-signin" && marketsLoaded(s))), false);
+    paint("keyring", JSON.stringify([kr.panel, kr.code, kr.manage ?? null, s.step, marketsLoaded(s)]), () => keyringCard(kr, hd, s.step === "needs-signin" && marketsLoaded(s)), false);
 
     const signInShown = walletSignInAllowed(kr.panel);
-    paint("session", `${s.step}|${s.missing.join()}|${s.error}|${s.scanError}|${s.busy}|${s.sessionsUnread}|${walletLabel}|${marketsLoaded(s)}|${signInShown}`, () => {
+    paint("session", `${s.step}|${s.missing.join()}|${s.error}|${s.scanError}|${s.programMismatch}|${s.busy}|${s.sessionsUnread}|${walletLabel}|${marketsLoaded(s)}|${signInShown}`, () => {
       const out: Node[] = [];
       if (s.step === "unconfigured") out.push(h("section", { class: "card" }, h("h2", null, "Not configured"), h("p", null, COPY.notConfigured), s.missing.length ? h("p", { class: "muted" }, `Missing: ${s.missing.join(", ")}`) : null));
       else if (s.step === "disconnected" || s.step === "connecting") out.push(h("section", { class: "card" }, h("h2", null, "Connect"), h("p", null, "Connect a Solana wallet on devnet to see or open private positions."), walletLabel ? h("p", { class: "muted" }, walletLabel) : null));
       else if ((s.step === "needs-signin" || s.step === "signing") && signInShown) out.push(h("section", { class: "card" }, h("h2", null, "Unlock your positions"), h("p", null, COPY.signIn), h("p", { class: "muted" }, COPY.keysMemory),
         h("button", { class: "primary", onclick: hd.signIn, disabled: s.step === "signing" || !marketsLoaded(s) }, s.step === "signing" ? "Waiting for your wallet…" : !marketsLoaded(s) ? "Loading markets…" : "Sign in")));
       else if (s.step === "unstable-wallet") out.push(h("section", { class: "card", role: "alert" }, h("h2", null, "This wallet can't hold private positions"), h("p", { class: "err" }, COPY.unstableWallet)));
-      else if (s.step === "program-mismatch") out.push(h("section", { class: "card", role: "alert" }, h("h2", null, "This page and the program don't match"), h("p", { class: "err" }, COPY.programMismatch)));
-      else if (s.step === "scanning") out.push(h("section", { class: "card" }, h("p", null, "Looking for your positions on chain…")));
+      else if (s.step === "scanning" && !s.scanError) out.push(h("section", { class: "card" }, h("p", null, "Looking for your positions on chain…")));
+      if (s.programMismatch) out.push(h("section", { class: "card", role: "alert" }, h("h2", null, "This page and the program don't match"), h("p", { class: "err" }, COPY.programMismatch)));
       if (s.busy) out.push(h("section", { class: "card", role: "status" }, h("p", null, h("b", null, s.busy))));
-      if (s.scanError) out.push(h("section", { class: "card", role: "alert" }, h("p", { class: "err" }, `Your positions could not be read just now, so what is shown may be out of date: ${s.scanError}`)));
+      if (s.scanError) out.push(h("section", { class: "card", role: "alert" }, h("p", { class: "err" }, `Not everything could be read just now, so what is shown may be out of date: ${s.scanError}`)));
       if (s.step === "ready" && s.sessionsUnread) out.push(h("section", { class: "card", role: "status" }, h("p", null, SESSIONS_UNREAD_COPY)));
       if (s.error && s.step !== "unstable-wallet") out.push(h("section", { class: "card", role: "alert" }, h("p", { class: "err" }, s.error)));
       return out;
@@ -207,9 +207,11 @@ export function mount(root: HTMLElement, watchtowerConfigured = false) {
 
     const ready = s.step === "ready" && s.market !== null;
     const o = openPreview(s);
-    paint("open", `${ready}|${openOffered(s, soc.enabled)}|${s.marketId}|${JSON.stringify(s.form)}|${s.busy}|${s.market?.maxLev}|${s.market?.maintBps}|${s.market?.tiers.join()}|${s.market?.rangeWidthsBps.join()}|${s.market?.maxNotional}|${s.market?.openFee}|${s.market?.markQ64}|${s.market?.bandBps}|${s.market?.maxRatePerHour}|${s.market?.refreshSlackSecs}`, () => {
+    paint("open", `${ready}|${openOffered(s, soc.enabled)}|${openRefusal(s)}|${s.marketId}|${JSON.stringify(s.form)}|${s.busy}|${s.market?.maxLev}|${s.market?.maintBps}|${s.market?.tiers.join()}|${s.market?.rangeWidthsBps.join()}|${s.market?.maxNotional}|${s.market?.openFee}|${s.market?.markQ64}|${s.market?.bandBps}|${s.market?.maxRatePerHour}|${s.market?.refreshSlackSecs}`, () => {
       if (!ready || !s.market) return [];
       if (!openOffered(s, soc.enabled)) return [h("section", { class: "card" }, h("p", { class: "muted" }, COPY.openNotListed))];
+      const refused = openRefusal(s);
+      if (refused) return [h("section", { class: "card", role: "status" }, h("p", { class: "muted" }, refused))];
       const m = s.market;
       const f = s.form;
       const cap = leverageCap(m, f.side, m.rangeWidthsBps[f.widthIndex], f.tierIndex);

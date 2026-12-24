@@ -13,7 +13,7 @@ import {
 } from "../../src/zk/index";
 import { sealHash, thesisNonce } from "../../src/zk/thesisseal";
 import idl from "../../../target/idl/ringside_zk_perps.json";
-import { SELF_FILL_FINAL_ERRORS, initialState, marketIdsToRead, marketListed, openOffered, openPreview, programLayoutMatches, positionView, randomAccountId, reduce, sameSignature, socialCoin, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
+import { SELF_FILL_FINAL_ERRORS, initialState, marketIdsToRead, marketListed, openOffered, openPreview, openRefusal, programLayout, positionView, randomAccountId, reduce, sameSignature, socialCoin, type ChainAccount, type ConfirmKind, type Event as PageEvent, type MarketView, type ScanEntry, type State, type Status } from "./state";
 import { mount, type FaucetView } from "./view";
 import { COPY } from "../../src/zk/page/copy";
 import { refundChecks as newRefundChecks, refundOutdatedPosition } from "../../src/zk/page/outdated";
@@ -389,28 +389,63 @@ async function readMarkets() {
   if (last.status === "rejected") throw last.reason;
 }
 
-let layoutConfirmed = false;
+const confirmed = new Set<number>(); // markets whose extension had the size this page's IDL gives it
 /**
- * Asked once per page load, before anything is decoded or opened: the selected market's extension must have the size this page's IDL
- * gives it. False dispatches the mismatch, which is final for this page. A failed read throws and is asked again next time.
+ * Whether something may be opened on this market: its extension has the size the IDL says. Asked before anything is decoded,
+ * of every listed market not yet confirmed. Another size is a mismatch of page and program, final for this page. No account,
+ * or a read that fails, holds back opens on that market only and is asked again next time. Never throws.
  */
-async function programConfirmed(): Promise<boolean> {
-  if (layoutConfirmed || !marketIdsToRead(state).length) return true;
-  const { connection: conn, program: p } = chainSetup();
-  const ext = await conn.getAccountInfo(marketExtPda(p.programId, marketKey(state.marketId)), "confirmed");
-  if (!programLayoutMatches(ext?.data ?? null, p.coder.accounts.size("zkMarketExt"))) { dispatch({ type: "program-mismatch" }); return false; }
-  return (layoutConfirmed = true);
+async function programConfirmed(marketId: number = state.marketId): Promise<boolean> {
+  const listed = marketIdsToRead(state);
+  const ids = listed.filter((id) => !confirmed.has(id));
+  if (!state.programMismatch && ids.length) {
+    let datas: (Uint8Array | null)[] = ids.map(() => null);
+    let size = 0;
+    try {
+      const { connection: conn, program: p } = chainSetup();
+      size = p.coder.accounts.size("zkMarketExt");
+      datas = (await conn.getMultipleAccountsInfo(ids.map((id) => marketExtPda(p.programId, marketKey(id))), "confirmed")).map((i) => i?.data ?? null);
+    } catch { /* unconfirmed: read again next time */ }
+    ids.forEach((id, i) => {
+      const found = programLayout(datas[i], size);
+      if (found === "mismatch") { dispatch({ type: "program-mismatch" }); return; }
+      if (found === "ok") confirmed.add(id);
+      dispatch({ type: "layout", marketId: id, ok: found === "ok" });
+    });
+  }
+  return !state.programMismatch && (confirmed.has(marketId) || !listed.length);
+}
+
+/** Before a set-up or a keyring write: refused only for a real mismatch. */
+async function layoutRefused(): Promise<boolean> {
+  await programConfirmed();
+  return !!state.programMismatch;
+}
+
+/** What to show for a failed read: under a mismatch the decoder's own words say nothing useful. */
+const readError = (e: unknown) => (state.programMismatch ? COPY.programMismatch : msg(e));
+
+/** The first read with a set of keys. A market that can't be read does not stop the scan: positions elsewhere keep their ways out. */
+async function loadPositions() {
+  await programConfirmed();
+  let failed: unknown;
+  await readMarkets().catch((e) => { failed = e; });
+  try { dispatch({ type: "scanned", ...await scan() }); }
+  catch (e) { if (!state.programMismatch) throw e; failed = e; }
+  if (failed !== undefined) dispatch({ type: "scan-failed", message: readError(failed) });
 }
 
 async function poll() {
-  if (!external || !keys || state.step === "signing" || state.step === "needs-signin" || state.step === "program-mismatch") return;
+  if (!external || !keys || state.step === "signing" || state.step === "needs-signin") return;
   try {
-    if (!await programConfirmed()) return;
-    await readMarkets();
+    await programConfirmed();
+    let failed: unknown;
+    await readMarkets().catch((e) => { failed = e; });
     dispatch({ type: "scanned", ...await scan() });
+    if (failed !== undefined) dispatch({ type: "scan-failed", message: readError(failed) });
     void autoRefresh();
     void readClaims();
-  } catch (e) { dispatch({ type: "scan-failed", message: msg(e) }); }
+  } catch (e) { dispatch({ type: "scan-failed", message: readError(e) }); }
 }
 
 // ---- actions --------------------------------------------------------------------------------------------------------------------
@@ -438,7 +473,7 @@ async function doOpen() {
     const job = prover.session();
     const { program: p, connection: conn } = chainSetup();
     const owner = external!.owner;
-    if (!await programConfirmed()) return;
+    if (!await programConfirmed(marketId)) throw new Error(openRefusal(state) ?? COPY.openUnconfirmed);
     const used = signedIn();
     const same = sameSession();
     /** The open rule (opengate.ts), on the chain as read now. */
@@ -925,6 +960,8 @@ async function signIn(old = false) {
   viewKeys.reset(); sdispatch({ type: "viewing", status: "unknown", error: null });
   dispatch({ type: "signing" });
   try {
+    await programConfirmed();
+    if (!same()) return;
     const f = external.wallet.features["solana:signMessage"];
     const message = signInMessageV2(programId, CLUSTER, siteDomain.domain, external.account.address);
     const [{ signature }] = await f.signMessage({ account: external.account, message });
@@ -953,8 +990,7 @@ async function signIn(old = false) {
     // A wallet that already has positions can now move to a passkey: keep the seed (memory only) to seal beside the new key.
     if (passkeysOn && keyringPanel.mode === "choose" && !keyringPanel.canSetUp) { dropLegacy(); legacy = legacySeed(signature as Uint8Array); kdispatch({ type: "legacy-ready" }); }
     dispatch({ type: "keys-ready" });
-    await readMarkets();
-    dispatch({ type: "scanned", ...await scan() });
+    await loadPositions();
   } catch (e) { if (!same()) return; keys = null; dispatch({ type: "connected", address: external.account.address }); dispatch({ type: "error", message: msg(e) }); }
 }
 
@@ -975,6 +1011,7 @@ async function checkKeyring() {
   const same = sameSession(), owner = external.owner;
   if (passkeysOn) kdispatch({ type: "checking" });
   try {
+    await programConfirmed();
     const k = await readKeyring(owner);
     if (!same()) return;
     if (k) {
@@ -985,13 +1022,15 @@ async function checkKeyring() {
       if (!same()) return;
       kdispatch({ type: "no-keyring", hasPositions: mine.length > 0, setupsPaused: !setupsOn });
     }
-  } catch (e) { if (same() && passkeysOn) kdispatch({ type: "check-failed", message: msg(e) }); }
+  } catch (e) { if (same() && passkeysOn) kdispatch({ type: "check-failed", message: readError(e) }); }
 }
 
 async function setupBegin(migrate = false) {
   if (!external || !programId || keyringPanel.mode !== "choose") return;
   if (migrate ? !keyringPanel.canMove || !legacy : !keyringPanel.canSetUp) return;
   if (!setupsOn || keyringPanel.paused) return;
+  if (await layoutRefused()) { dispatch({ type: "error", message: COPY.programMismatch }); return; }
+  if (keyringPanel.mode !== "choose" || setupDraft) return; // gone, or begun, while that was read
   setupDraft = startSetup(kctx(), migrate && legacy ? { legacySeed: legacy } : {});
   setupResult = null; pendingSetup = null;
   kdispatch({ type: "setup-begin", typeBackGroup: setupDraft.typeBackGroup, migrate });
@@ -1075,8 +1114,7 @@ async function setupDone(draft: SetupDraft, r: SetupResult, same: () => boolean)
   kdispatch({ type: "setup", action: { type: "saved" } });
   dispatch({ type: "keys-ready" });
   keyringChanged();
-  await readMarkets();
-  dispatch({ type: "scanned", ...await scan() });
+  await loadPositions();
 }
 
 /** Seals the keyring, has the wallet sign init_keyring, then opens positions with the new keys. */
@@ -1086,6 +1124,8 @@ async function setupSave() {
   const current = () => same() && setupDraft === draft;
   kdispatch({ type: "setup", action: { type: "save" } });
   try {
+    if (await layoutRefused()) throw new Error(COPY.programMismatch);
+    if (!current()) return;
     setupResult ??= finishSetup(draft);
     const r = setupResult;
     // An earlier send may have landed since.
@@ -1161,6 +1201,7 @@ const canManage = () => !!(passkeysOn && unlocked && keyringData && external && 
 
 /** The keyring as it is now, for building a change: refused if it no longer holds what this tab unlocked. */
 async function freshKeyring(same: () => boolean): Promise<KeyringAccount> {
+  if (await layoutRefused()) throw new Error(COPY.programMismatch);
   const k = await readKeyring();
   if (!same() || !unlocked) throw new Error(OPEN_GATE_COPY["wallet-changed"]);
   if (!k || !sameBytes(k.secrets, unlocked.secretsSeen)) throw new UnlockError("keyring-changed");
@@ -1368,10 +1409,8 @@ async function useUnlocked(u: Unlocked) {
   if (used) recordUse(used, kctx(), u, Date.now());
   kdispatch({ type: "unlocked", via: u.kind });
   dispatch({ type: "keys-ready" });
-  try {
-    await readMarkets();
-    dispatch({ type: "scanned", ...await scan() });
-  } catch (e) { dispatch({ type: "error", message: msg(e) }); }
+  try { await loadPositions(); }
+  catch (e) { dispatch({ type: "error", message: msg(e) }); }
 }
 
 /** Runs one way of unlocking; what it opens is dropped if the wallet changed while it ran. */
@@ -1380,6 +1419,8 @@ async function unlockWith(via: "passkey" | "code" | "wallet", open: (k: KeyringA
   const same = sameSession();
   kdispatch({ type: "unlock-busy", via });
   try {
+    await programConfirmed();
+    if (!same()) return;
     const u = await open(keyringData);
     if (!same()) { lock(u); return; }
     await useUnlocked(u);

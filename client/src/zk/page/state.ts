@@ -112,8 +112,7 @@ export interface Position {
 /** `leverage` moves in steps of 0.1 and never exceeds `leverageCap` for the chosen side, width and market. */
 export interface Form { side: 0 | 1; tierIndex: number; leverage: number; widthIndex: number }
 
-/** `program-mismatch`: the program's accounts are not the layout of this page's IDL. Nothing is offered until the page is reloaded. */
-export type Step = "unconfigured" | "disconnected" | "connecting" | "needs-signin" | "signing" | "scanning" | "ready" | "unstable-wallet" | "program-mismatch";
+export type Step = "unconfigured" | "disconnected" | "connecting" | "needs-signin" | "signing" | "scanning" | "ready" | "unstable-wallet";
 
 /** An action that needs an in-page confirmation before anything is sent to the wallet (same pattern as make-public). */
 export type ConfirmKind = "close" | "claim-late";
@@ -172,6 +171,10 @@ export interface State {
   error: string | null;
   /** Why the last scan of the wallet's accounts failed; null once one succeeds. */
   scanError?: string | null;
+  /** The program's accounts are not the layout of this page's IDL: nothing is opened or set up until the page is reloaded. */
+  programMismatch?: boolean;
+  /** Markets whose extension could not be read: nothing is opened on them until it is. */
+  unconfirmed?: number[];
   /** ZKP-04: refunds waiting in this wallet's claim account, by market id (only markets read so far; 0 or absent = none). */
   claims?: Record<number, bigint>;
   /** Pending opens the page found it cannot fill (a final program answer): it does not offer to fill them again. */
@@ -185,6 +188,7 @@ export type Event =
   | { type: "keys-ready" }
   | { type: "unstable-wallet" }
   | { type: "program-mismatch" }
+  | { type: "layout"; marketId: number; ok: boolean }
   | { type: "scan-failed"; message: string }
   | { type: "ask-confirm"; kind: ConfirmKind; account: string }
   | { type: "cancel-confirm" }
@@ -264,8 +268,13 @@ export function marketIdsToRead(s: Pick<State, "markets" | "marketId">): number[
 /** Whether the page offers to open on the selected market. With a social service, only on a market it lists; a build without one offers its own market. */
 export const openOffered = (s: Pick<State, "markets" | "marketId">, social: boolean): boolean => !social || marketListed(s, s.marketId);
 
-/** Whether an account read from the program has the size the page's IDL gives it (`size`, discriminator included). */
-export const programLayoutMatches = (data: Uint8Array | null, size: number): boolean => data !== null && data.length === size;
+/** An account read from the program against the size the page's IDL gives it (`size`, discriminator included). */
+export const programLayout = (data: Uint8Array | null, size: number): "ok" | "mismatch" | "missing" =>
+  !data?.length ? "missing" : data.length === size ? "ok" : "mismatch";
+
+/** Why nothing can be opened on the picked market just now, or null. */
+export const openRefusal = (s: Pick<State, "marketId" | "programMismatch" | "unconfirmed">): string | null =>
+  s.programMismatch ? COPY.programMismatch : s.unconfirmed?.includes(s.marketId) ? COPY.openUnconfirmed : null;
 
 /** True when the service lists this market (it is in the page's list and was not only discovered on chain): only then may a position there be made public. */
 export const marketListed = (s: Pick<State, "markets">, marketId: number): boolean => s.markets.some((m) => m.id === marketId && !m.discovered);
@@ -317,7 +326,6 @@ const toPosition = (e: ScanEntry, selected: number): Position => ({
 });
 
 export function reduce(s: State, e: Event): State {
-  if (s.step === "program-mismatch") return s;
   if (s.step === "unconfigured") return s;
   // A wallet that signs differently each time can never hold private positions: nothing but disconnecting moves on from here.
   if (s.step === "unstable-wallet" && e.type !== "disconnect") return s;
@@ -325,7 +333,11 @@ export function reduce(s: State, e: Event): State {
     case "connecting": return { ...s, step: "connecting", error: null };
     case "connected": return { ...s, step: "needs-signin", address: e.address, error: null };
     case "signing": return { ...s, step: "signing", error: null };
-    case "program-mismatch": return { ...s, step: "program-mismatch", error: null, busy: null, scanError: null, positions: [], preUpgrade: [], outdated: [], notYours: [], reclaimable: [], closable: [], confirm: null };
+    case "program-mismatch": return { ...s, programMismatch: true };
+    case "layout": {
+      const rest = (s.unconfirmed ?? []).filter((id) => id !== e.marketId);
+      return { ...s, unconfirmed: e.ok ? rest : [...rest, e.marketId] };
+    }
     case "unstable-wallet": return { ...s, step: "unstable-wallet", error: COPY.unstableWallet, busy: null, positions: [], preUpgrade: [], outdated: [], notYours: [], reclaimable: [], closable: [], confirm: null };
     case "ask-confirm": return s.busy ? s : { ...s, confirm: { kind: e.kind, account: e.account }, error: null };
     case "cancel-confirm": return { ...s, confirm: null };
@@ -380,7 +392,7 @@ export function reduce(s: State, e: Event): State {
       const p = s.positions.find((x) => x.account === e.account);
       return p ? { ...s, selfFillFinal: [...new Set([...(s.selfFillFinal ?? []), lifeKey(p.chain)])] } : s;
     }
-    case "disconnect": return { ...initialState({ ok: true, markets: s.markets }), marketId: s.marketId, views: s.views, form: s.form, market: s.market, slot: s.slot, now: s.now };
+    case "disconnect": return { ...initialState({ ok: true, markets: s.markets }), marketId: s.marketId, views: s.views, form: s.form, market: s.market, slot: s.slot, now: s.now, programMismatch: s.programMismatch };
   }
 }
 
