@@ -9,6 +9,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { commitment } from "./commit.js";
 import { bytesToBigBE } from "./field.js";
 import { memoKeyVersionOf, positionSecret, sameKeySet } from "./keys.js";
+import { deriveSessionKeys, type SessionOpener } from "./sessionkeys.js";
 import { MEMO_KEY_V1, MEMO_LEN, MEMO_NONCE_LEN, openMemo, sealMemo, type MemoKeyVersion, type MemoPlain } from "./memo.js";
 
 const SALT_LABEL = new TextEncoder().encode("ringside-zk-salt v1");
@@ -60,15 +61,19 @@ const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "
 /**
  * For a position whose memo no longer decrypts but whose 24 nonce bytes are intact: rebuilds the position secret and salt
  * from the keys and tries each candidate side and size against the on-chain commitment (32 bytes). null if none matches,
- * as with a wrong key, account or nonce.
+ * as with a wrong key, account or nonce. For an account a session opened, pass its `session` (the opener tail): the keys
+ * that session was given from these are tried first.
  */
 export async function recoverOpening(
   keys: OpeningKeys, account: PublicKey, nonce: Uint8Array, stored: Uint8Array, candidates: Iterable<{ side: number; N: bigint }>,
+  { session }: { session?: SessionOpener | null } = {},
 ): Promise<{ side: number; N: bigint; posSecret: bigint; salt: bigint } | null> {
-  const { posSecret, salt } = await positionOpening(keys, account, nonce);
-  const want = hex(stored);
-  for (const { side, N } of candidates) {
-    if ((await commitment(posSecret, side, N, salt)).toString(16).padStart(64, "0") === want) return { side, N, posSecret, salt };
+  const all = [...candidates], want = hex(stored);
+  for (const k of session ? [deriveSessionKeys(keys.masterSecret, session), keys] : [keys]) {
+    const { posSecret, salt } = await positionOpening(k, account, nonce);
+    for (const { side, N } of all) {
+      if ((await commitment(posSecret, side, N, salt)).toString(16).padStart(64, "0") === want) return { side, N, posSecret, salt };
+    }
   }
   return null;
 }

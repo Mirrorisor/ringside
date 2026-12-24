@@ -52,16 +52,24 @@ interface IdlLike { instructions: { name: string; accounts: { name: string }[] }
 /** Anchor discriminator: the first 8 bytes of sha256("global:<name>"). */
 export const ixDiscriminator = (name: string) => createHash("sha256").update(`global:${name}`).digest().subarray(0, 8).toString("hex");
 
+/**
+ * The session instructions that do the same to a position as an owner's one (a session key signing for the owner). An IDL of a
+ * program without sessions has none of them.
+ */
+const SESSION_IXS: Record<string, ZkBookIx> = { request_open_session: "request_open", request_close_session: "request_close", settle_session: "settle" };
+
 /** Positions of `market` and `account` in each followed instruction's account list, taken from the IDL. */
 export function zkIxTable(idl: IdlLike): Map<string, { name: ZkBookIx; market: number; account: number }> {
   const out = new Map<string, { name: ZkBookIx; market: number; account: number }>();
-  for (const name of ZK_BOOK_IXS) {
-    const ix = idl.instructions.find((i) => i.name === name);
-    if (!ix) throw new Error(`IDL has no instruction ${name}`);
+  const sessions = Object.keys(SESSION_IXS).filter((s) => idl.instructions.some((i) => i.name === s));
+  for (const ixName of [...ZK_BOOK_IXS, ...sessions]) {
+    const ix = idl.instructions.find((i) => i.name === ixName);
+    if (!ix) throw new Error(`IDL has no instruction ${ixName}`);
+    const name = SESSION_IXS[ixName] ?? (ixName as ZkBookIx);
     const market = ix.accounts.findIndex((a) => a.name === "market");
     const account = ix.accounts.findIndex((a) => a.name === "account");
-    if (market < 0 || account < 0) throw new Error(`IDL instruction ${name} lacks market or account`);
-    out.set(ixDiscriminator(name), { name, market, account });
+    if (market < 0 || account < 0) throw new Error(`IDL instruction ${ixName} lacks market or account`);
+    out.set(ixDiscriminator(ixName), { name, market, account });
   }
   return out;
 }

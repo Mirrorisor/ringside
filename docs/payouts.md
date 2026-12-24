@@ -2,7 +2,7 @@
 
 > **Proposal. Nothing implements this.** No program, circuit, relayer or page does any of what is described below, and none of it is scheduled by this document. The only code is the transaction size counter (section 9), which nothing else imports.
 
-Status: draft, for review. Written 14 Dec 2026 against main `6b7ec33`; facts re-checked 24 Dec 2026 against main `1b8331b`. Phase 1 needs one small program change (the rent payer); phase 2 adds the private balance to `ringside_zk_perps`. Nothing here is on mainnet before its own ceremony, a second outside audit and a legal view (decision 7).
+Status: draft, for review. Written 14 Dec 2026 against main `6b7ec33`; facts re-checked 24 Dec 2026 against main `ddca687`. Phase 1 needs one small program change (the rent payer); phase 2 adds the private balance to `ringside_zk_perps`. Nothing here is on mainnet before its own ceremony, a second outside audit and a legal view (decision 7).
 
 Today every private position is owned by, funded from and paid to the trader's connected wallet, so anyone can list a wallet's
 positions and read each settled payout. This spec fixes the formats for the two pieces that cut that link: a **fresh owner key per
@@ -33,7 +33,7 @@ hide the sender. So Ringside builds its own pool (decision 1).
 
 ## 2. Code facts the design rests on
 
-Checked in `programs/ringside_zk_perps/src` and `client/src` at `1b8331b`.
+Checked in `programs/ringside_zk_perps/src` and `client/src` at `ddca687`.
 
 - `request_open` creates the account with `init, payer = owner`, so the owner signs and pays rent, and moves the tier from `owner_usdc` (`token::authority = owner`). The account PDA is `["zkacct", market, owner, account_id u64 le]`.
 - `settle` pays `p` less the close fee (and a late-claim penalty on a forfeited position) to `dest`, which must be a USDC account whose authority is `account.owner`, and `dest` is bound into the settle proof. **The payout always lands with the owner key**, so the owner key itself has to be the fresh one.
@@ -44,6 +44,7 @@ Checked in `programs/ringside_zk_perps/src` and `client/src` at `1b8331b`.
 - `request_open` takes `account_id u64, commitment [32], tier_index u8, band_lo, band_hi, lo, hi (u128 each), proof, memo [64]`: 369 bytes of instruction data with the discriminator. The commitment includes a salt derived from the memo key and the memo's nonce (`opening.ts`).
 - The client sets a compute limit per instruction from measured figures, up to 400,000, and adds a priority fee only when asked (`program.ts`). The keeper batches against `MAX_TX_BYTES = 1232`.
 - Poseidon domain tags are names registered in `zk/spec/domains.json`, one arity per name, for ever. The hash takes at most 4 inputs.
+- Trading sessions (devnet only) let a session key open and settle for an owner from a float. The position still belongs to the owner's wallet and pays into its associated token account, so a session does not unlink anything. A pool-funded position would have to say whether sessions apply to it.
 - The relayer's program allowlist (`client/src/relayer.ts`) covers Rings and `ringside_perps`, not `ringside_zk_perps`.
 - The relayer already has a screening hook (`httpScreen`: POST `{ addresses }` → `{ allowed }`).
 

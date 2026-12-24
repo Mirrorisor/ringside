@@ -45,7 +45,7 @@ test("discriminators match Anchor's sha256('global:<name>') and the IDL", () => 
     if (!ix.discriminator) continue;
     assert.equal(ixDiscriminator(ix.name), Buffer.from(ix.discriminator).toString("hex"), ix.name);
   }
-  assert.equal(table.size, 9);
+  assert.equal(table.size, 12);
 });
 
 test("decodeZkTx: finds followed instructions, inner ones too, reads settle's p, skips failed and foreign", () => {
@@ -583,4 +583,41 @@ test("a failed read at the close fill is remembered across a restart", async () 
     await again.idle();
     assert.deepEqual(again.skew(market), []);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---- the session instructions ----
+
+test("decodeZkTx: a session's close request and settle count as the owner's do", () => {
+  const market = addr(), account = addr();
+  const tx = { signature: "s-session", timestamp: 1_765_000_000, instructions: [
+    ixFor("request_close_session", market, account, u64(1n)),
+    ixFor("settle_session", market, account, Buffer.concat([u64(4321n), Buffer.alloc(264)])),
+    ixFor("refresh_session", market, account), // not followed
+  ] };
+  const ev = decodeZkTx(tx, PROGRAM, table);
+  assert.deepEqual(ev.map((e) => [e.kind, e.account, e.market]), [["request_close", account, market], ["settle", account, market]]);
+  assert.equal(ev[1].p, 4321n);
+  assert.deepEqual(decodeZkTx({ ...tx, instructions: [ixFor("request_open_session", market, account)] }, PROGRAM, table).map((e) => e.kind), ["request_open"]);
+});
+
+test("a session's open at an address marks it reused, so an unread settle never takes the new position's state", async () => {
+  const market = addr(), account = addr();
+  let fail = true;
+  const st = { C: 1_000_000_000n, E: Q * 100n, M: Q * 120n, Iclose: 0n, Isnap: 0n, maxPayoutMult: 10n };
+  const book = new ZkBook({ k: 1, retryMs: 10, closeState: async () => { if (fail) throw new Error("down"); return st; } });
+  book.add(decodeZkTx({ signature: "a", timestamp: 1_765_000_000, instructions: [ixFor("settle_session", market, account, u64(payout({ side: 0n, N: 4_000_000_000n, ...st })))] }, PROGRAM, table));
+  await book.idle();
+  book.add(decodeZkTx({ signature: "b", timestamp: 1_765_000_010, instructions: [ixFor("request_open_session", market, account)] }, PROGRAM, table));
+  fail = false;
+  await until("the settle is given up", () => book.skew(market).length === 0 && book.activity(market).length === 1);
+  await new Promise((r) => setTimeout(r, 80));
+  await book.idle();
+  assert.deepEqual(book.skew(market), []);
+  book.stop();
+});
+
+test("an IDL without sessions is still followed", () => {
+  const plainIdl = { ...idl, instructions: idl.instructions.filter((i) => !i.name.endsWith("_session")) };
+  assert.equal(zkIxTable(plainIdl).size, 9);
+  assert.equal(table.size, 12);
 });

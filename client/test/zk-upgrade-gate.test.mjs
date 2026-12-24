@@ -485,13 +485,16 @@ test("--allow-new: a null program account is not a first deploy while its progra
 const longer = (n) => (a) => ({ data: Buffer.concat([a.data, Buffer.alloc(n)]) });
 test("unchanged keys do not excuse accounts the new build cannot read", async () => {
   const so = soFile(program()), base = { statuses: ["open"], elf: program() };
+  // 40 bytes is the session opener tail, so that case is a build without sessions.
+  const noSessions = join(tmp("idl-"), "idl.json");
+  writeFileSync(noSessions, JSON.stringify({ ...idl, instructions: idl.instructions.filter((i) => i.name !== "request_open_session") }));
   const cases = [
-    ["40 bytes longer", { tweak: longer(40) }],
+    ["40 bytes longer", { tweak: longer(40) }, ["--idl", noSessions]],
     ["one byte longer", { tweak: longer(1) }],
     ["not at the address its fields derive", { tweak: () => ({ pubkey: Keypair.generate().publicKey }) }],
   ];
-  for (const [why, opts] of cases) {
-    const r = await check({ ...base, ...opts }, ["--so", so], notNeeded);
+  for (const [why, opts, flags = []] of cases) {
+    const r = await check({ ...base, ...opts }, ["--so", so, ...flags], notNeeded);
     assert.equal(r.code, 1, `${why}: ${r.text}`);
     assert.match(r.text, /Drain required: .*layout/, why);
   }
