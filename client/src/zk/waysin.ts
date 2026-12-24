@@ -341,6 +341,18 @@ export function countOpenedByPrevious(
 }
 
 /**
+ * How many accounts that are not done have a memo no key held here opens (the current set, the previous ones, and the
+ * keys derived for the account's session).
+ */
+export function countUnopened(
+  keySets: { keys: ZkKeys; memo: MemoKey }[],
+  accounts: Parameters<typeof countOpenedByPrevious>[1],
+): number {
+  return accounts.filter((a) => a.status !== "done" && ![...(a.session ? sessionKeySets(keySets, a.session) : []), ...keySets]
+    .some((s) => openMemo(s.memo.memoKey, a.account, a.memo, s.memo.keyVersion))).length;
+}
+
+/**
  * Finds which key set opened a position: the first set whose memo key opens the memo and whose keys pass `check` (the
  * page's commitment check, async because it hashes). Returns the set's index (0 is the current key) and the memo.
  */

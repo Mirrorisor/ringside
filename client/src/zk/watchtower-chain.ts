@@ -42,7 +42,7 @@ export interface WatchedState extends ChainState {
 /** Anchor-decoded `ZkAccount` -> the views the planner and the upload checks use. */
 export function watchedAccount(address: PublicKey, raw: any): WatchedAccount {
   return {
-    address, owner: raw.owner, market: raw.market, accountId: b(raw.accountId), status: statusOf(raw.status), seq: b(raw.seq),
+    address, owner: raw.owner, market: raw.market, accountId: b(raw.accountId), status: statusOf(raw.status), seq: b(raw.seq), createdSlot: b(raw.createdSlot),
     proofVersion: n(raw.proofVersion), keysFingerprint: Uint8Array.from(raw.keysFingerprint as number[]), memo: Uint8Array.from(raw.memo as number[]),
     commitment: Uint8Array.from(raw.commitment as number[]), paramsVersion: n(raw.paramsVersion),
     rangeWidthsBps: (raw.rangeWidthsBps as { toString(): string }[]).map(n), lo: b(raw.lo), hi: b(raw.hi), rangeExpiry: n(raw.rangeExpiry),
@@ -53,7 +53,7 @@ export function watchedAccount(address: PublicKey, raw: any): WatchedAccount {
 
 /** Anchor-decoded `ZkRefresher` -> the entry the planner checks. */
 export function watchedEntry(raw: any): WatchEntry {
-  return { refresher: raw.refresher, commitment: Uint8Array.from(raw.commitment as number[]) };
+  return { refresher: raw.refresher, commitment: Uint8Array.from(raw.commitment as number[]), accountCreatedSlot: b(raw.accountCreatedSlot ?? raw.account_created_slot) };
 }
 
 /**

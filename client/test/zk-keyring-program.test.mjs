@@ -90,7 +90,7 @@ test("builders refuse wrong sizes before anything is signed", async () => {
 test("decodeKeyring reads what anchor's coder writes", async () => {
   const acct = {
     owner, version: new BN(5), salt: Array.from(fill(32, 1)), secrets: Array.from(fill(106, 2)),
-    envelopes: [Array.from(envelope(2, 0, 3)), Array.from(envelope(1, 7, 4))], bump: 254,
+    envelopes: [Array.from(envelope(2, 0, 3)), Array.from(envelope(1, 7, 4))], bump: 254, _reserved: Array(64).fill(0),
   };
   const enc = await program.coder.accounts.encode("zkKeyring", acct);
   const data = new Uint8Array(KEYRING_ACCOUNT_SPACE);
@@ -102,6 +102,7 @@ test("decodeKeyring reads what anchor's coder writes", async () => {
   assert.deepEqual([k.salt, k.secrets], [fill(32, 1), fill(106, 2)]);
   assert.deepEqual(k.envelopes, [envelope(2, 0, 3), envelope(1, 7, 4)]);
   assert.equal(k.bump, 254);
+  assert.equal(KEYRING_ACCOUNT_SPACE, 885, "discriminator, fields, six envelopes and 64 reserved bytes");
 
   assert.throws(() => decodeKeyring(data.slice(0, KEYRING_ACCOUNT_SPACE - 1)), /too short/);
   const other = data.slice(); other[0] ^= 1;

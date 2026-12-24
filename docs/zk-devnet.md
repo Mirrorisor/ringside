@@ -40,7 +40,7 @@ Defined in `client/src/zk/pilot-params.ts` (one source for the init script and t
 | tiers | 100 / 1,000 / 10,000 USDC | collateral tiers (public) |
 | max_notional | 50,000 USDC | top tier x 5x |
 | max_payout_mult | 10 | a position is paid at most 10x its tier |
-| open / close fee, keeper reward | 1 / 0.5 / 1 USDC | all below the smallest tier |
+| open / close fee, keeper reward | 1 / 0.5 / 1 USDC | fees below the smallest tier; keeper reward at most the open fee, and a forfeit pays at most the fee the position paid |
 | forfeit_penalty_bps | 1000 | 10% |
 | min_private_positions | 5 | threshold for the program's "private enough" event |
 | oi_insurance_mult_bps | 50,000 | OI cap: sum(tiers) x 5 <= LP x 5. The payout reserve (sum(tiers) x 10 <= LP) binds first, so LP capital L supports L/10 of aggregate collateral |
@@ -247,6 +247,7 @@ Caddy serves `/private` from `/opt/ringside/zk-pilot` (mounted at `/srv/zk-pilot
 
 ### 9. Verify
 
+- The page and the program are the same build. The market extension on chain must have the size the page's IDL gives it, 1744 bytes: `solana account <ext address> -u devnet` shows `Length: 1744 (0x6d0) bytes` (the address is `["zkmktext", market]` of the program in `VITE_ZK_PROGRAM_ID`). The page reads this for the listed markets before it reads anything else. If an extension has another size, it says that the page and the program don't match and nothing new can be opened or set up; positions it can read can still be closed, settled or reclaimed. If there is no such account, or it can't be read, only opens on that market are held back, and it is read again on the next poll.
 - `https://<app domain>/private` shows the banner "This is a devnet pilot...". Open the browser console and check for Content-Security-Policy violations (the CSP is untested against a real build until this step; if wasm or the RPC is blocked, fix `deploy/Caddyfile` or `ZK_CONNECT_SRC`).
 - Connect a devnet wallet and give it test USDC: `spl-token create-account $MINT --owner <wallet address> --fee-payer $AUTH --url devnet`, then `spl-token mint $MINT 1000 <the token account it printed> --mint-authority $AUTH --fee-payer $AUTH --url devnet`. Sign in and open the smallest tier. A fill takes up to ~20 s (it needs a mark newer than the request).
 - `docker compose logs zk-keeper` shows `fillOpen`.

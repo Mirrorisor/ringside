@@ -32,7 +32,7 @@ export {
 export type { SetupDraft, SetupResult, SetupErrorCode, SetupStep, SetupState, SetupAction, EnrollParams } from "./setup.js";
 export {
   unlockOrder, unlockWithPasskey, unlockWithRecoveryCode, addPasskey, startNewRecoveryCode, confirmNewRecoveryCode, newRecoveryEnvelope,
-  checkRemoval, changeKey, dropPrevious, countOpenedByPrevious, findKeySet, lock, readLastUse, recordUse, lastUseKey, UnlockError, UNLOCK_ERROR_COPY, ENVELOPE_KIND_BYTE,
+  checkRemoval, changeKey, dropPrevious, countOpenedByPrevious, countUnopened, findKeySet, lock, readLastUse, recordUse, lastUseKey, UnlockError, UNLOCK_ERROR_COPY, ENVELOPE_KIND_BYTE,
   addWalletWayIn, unlockWithWallet, canGoPasskeyOnly,
 } from "./waysin.js";
 export type { KeyringData, Unlocked, UnlockErrorCode, NewCodeDraft, StorageLike, SignMessage } from "./waysin.js";
@@ -49,6 +49,6 @@ export {
 } from "./filltarget.js";
 export type { ExtView, MarkEntry, OpenTarget, GraceClock, PythUpdateInfo, HermesHistory, HermesUpdate, PythTarget, PostAndRun } from "./filltarget.js";
 export {
-  SESSION_KEYS_LABEL, SESSION_LIVE_COPY, deriveSessionKeys, sessionAddress, newSessionGrant, sessionGrantKeys, sessionKeySets, readOpener,
+  SESSION_KEYS_LABEL, SESSION_LIVE_COPY, deriveSessionKeys, sessionAddress, newSessionGrant, sessionGrantKeys, sessionKeySets, readOpener, openerFor, openerOf, type AccountOpener,
   sessionOpeners, openersOrLast, liveSessions, type SessionOpener,
 } from "./sessionkeys.js";

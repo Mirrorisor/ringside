@@ -1,3 +1,5 @@
+import BN from "bn.js";
+import { watchedEntry } from "../dist/zk/watchtower-chain.js";
 import { existsSync } from "node:fs";
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
@@ -7,7 +9,7 @@ import * as snarkjs from "snarkjs";
 import { openWitness, refreshWitness, settleWitness } from "../dist/zk/inputs.js";
 import { prove, encodeProof, terminateProver } from "../dist/zk/prove.js";
 import { proofToWire } from "../../zk/spec/bls12381.mjs";
-import { zkProgram, requestOpenIx, fillOpenIx, resolveStuckOpenIx, withdrawClaimIx, initMarketExtIx, setMarkIx, lpWithdrawIx, repayInsuranceIx, proposeInsuranceSweepIx, cancelInsuranceSweepIx, executeInsuranceSweepIx, settleIx, refreshIx, setRefresherIx, clearRefresherIx, refreshDelegatedIx, refresherPda, marketPda, marketExtPda, claimPda, accountPda, vaultPda } from "../dist/zk/program.js";
+import { zkProgram, requestOpenIx, fillOpenIx, resolveStuckOpenIx, withdrawClaimIx, initMarketExtIx, setMarkIx, lpWithdrawIx, repayInsuranceIx, proposeInsuranceSweepIx, cancelInsuranceSweepIx, executeInsuranceSweepIx, settleIx, refreshIx, setRefresherIx, clearRefresherIx, requestCloseIx, closeAccountIx, refreshDelegatedIx, refresherPda, marketPda, marketExtPda, claimPda, accountPda, vaultPda } from "../dist/zk/program.js";
 import { splitKey } from "../../zk/spec/encode.mjs";
 
 const fx = (n) => JSON.parse(readFileSync(new URL(`../../tests/fixtures/zk/${n}.json`, import.meta.url)));
@@ -151,12 +153,19 @@ test("refresh delegation: the delegate signs, the entry PDA hangs off the positi
   const entry = refresherPda(programId, account);
   assert.equal(entry.toBase58(), PublicKey.findProgramAddressSync([Buffer.from("zkrefresher"), account.toBuffer()], programId)[0].toBase58());
 
-  const [set] = await setRefresherIx(program, { owner, marketId: 1, accountId: 1n, refresher: keeper });
+  const [set] = await setRefresherIx(program, { owner, marketId: 1, accountId: 1n, refresher: keeper, accountCreatedSlot: 321n });
   assert.deepEqual(set.keys.map((k) => [k.pubkey.toBase58(), k.isSigner]).slice(0, 3),
     [[owner.toBase58(), true], [account.toBase58(), false], [entry.toBase58(), false]]);
+  const named = (ix) => String(program.coder.instruction.decode(ix.data).data.account_created_slot ?? program.coder.instruction.decode(ix.data).data.accountCreatedSlot);
   assert.equal(program.coder.instruction.decode(set.data).data.refresher.toBase58(), keeper.toBase58());
+  assert.equal(named(set), "321");
 
-  const [clear] = await clearRefresherIx(program, { owner, marketId: 1, accountId: 1n });
+  const [clear] = await clearRefresherIx(program, { owner, marketId: 1, accountId: 1n, accountCreatedSlot: 322n });
+  assert.equal(named(clear), "322");
+  const base = { owner, marketId: 1, accountId: 1n };
+  assert.equal(named((await requestCloseIx(program, { ...base, accountCreatedSlot: 323n }))[0]), "323");
+  assert.equal(named((await closeAccountIx(program, { ...base, accountCreatedSlot: 324n }))[0]), "324");
+  await assert.rejects(async () => closeAccountIx(program, base), /creation slot/);
   assert.deepEqual(clear.keys.map((k) => k.pubkey.toBase58()), [owner.toBase58(), entry.toBase58()]);
 
   const price = Keypair.generate().publicKey;
@@ -217,4 +226,13 @@ test("market-level builders pass the ext account and encode their arguments", as
   const [ca] = await cancelInsuranceSweepIx(program, { marketId: 1, authority });
   const [ex] = await executeInsuranceSweepIx(program, { marketId: 1, authority });
   assert.deepEqual([ca, ex].map((i) => program.coder.instruction.decode(Buffer.from(i.data)).name), ["cancelInsuranceSweep", "executeInsuranceSweep"]);
+});
+
+test("a refresh delegate entry is 177 bytes and carries the creation slot it was set for", async () => {
+  const coder = zkProgram(provider, programId, idl).coder.accounts;
+  const k = Keypair.generate().publicKey;
+  const data = await coder.encode("zkRefresher", { account: k, owner: k, refresher: k, commitment: Array(32).fill(7), bump: 1, accountCreatedSlot: new BN("321"), _reserved: Array(32).fill(0) });
+  assert.equal(data.length, 177);
+  const e = watchedEntry(coder.decode("zkRefresher", data));
+  assert.equal(e.accountCreatedSlot, 321n);
 });

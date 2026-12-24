@@ -78,7 +78,7 @@ async function passes(deps, told = new Set()) {
   return r;
 }
 
-const due = (address, extra = {}) => ({ address, state: { account: chainAccount(address, { rangeExpiry: NOW + 600, ...extra }), entry: entry(), market: market() } });
+const due = (address, extra = {}) => ({ address, state: { account: chainAccount(address, { rangeExpiry: NOW + 600, ...extra }), entry: { ...entry(), accountCreatedSlot: extra.createdSlot }, market: market() } });
 const quiet = (address) => ({ address, state: { account: chainAccount(address), entry: entry(), market: market() } });
 
 test("a pass reads every covered position once and sends each due refresh with the state it read", async () => {
@@ -112,6 +112,20 @@ test("a failed send backs off that position only and logs one line", async () =>
   const again = await runWatchPass(t.deps, new Set());
   assert.equal(again.failed, 0);
   assert.equal(again.refreshed, 1);
+});
+
+test("what a pass remembers about an account is dropped when its ladder is for a later account at the address", async () => {
+  const k = key(10);
+  let fail = true;
+  const t = setup([due(k, { createdSlot: 100n })], { fail: () => fail });
+  t.store.get(k).life = 100n;
+  assert.equal((await runWatchPass(t.deps, new Set())).failed, 1);
+  assert.ok(t.backoff.blocked(k, NOW + 1));
+  // The account at the address is now another one, with a ladder of its own.
+  fail = false;
+  t.store.rows.set(k.toBase58(), { ladder: ladder(k), hash: "next", bytes: new Uint8Array(), life: 200n });
+  Object.assign(t.deps, { read: async () => ({ slot: 500, now: NOW, states: new Map([[k.toBase58(), due(k, { createdSlot: 200n }).state]]) }) });
+  assert.equal((await runWatchPass(t.deps, new Set())).refreshed, 1);
 });
 
 test("caps the sends per pass and counts the rest as waiting", async () => {

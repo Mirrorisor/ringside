@@ -21,8 +21,8 @@ import { initialState, reduce, SESSIONS_UNREAD_COPY } from "../dist/zk/page/stat
 import { zkProgram, requestCloseIx, accountPda, marketPda } from "../dist/zk/program.js";
 import { terminateProver } from "../dist/zk/prove.js";
 import {
-  SESSION_KEYS_LABEL, deriveSessionKeys, sessionAddress, newSessionGrant, sessionGrantKeys, sessionKeySets, readOpener, sessionOpeners, openersOrLast,
-  liveSessions,
+  SESSION_KEYS_LABEL, deriveSessionKeys, sessionAddress, newSessionGrant, sessionGrantKeys, sessionKeySets, readOpener, openerOf, sessionOpeners, openersOrLast,
+  liveSessions, openerFor,
 } from "../dist/zk/sessionkeys.js";
 
 const programId = Keypair.generate().publicKey;
@@ -63,19 +63,22 @@ async function setUp(opts = {}) {
 const setsOf = (keys, keyVersion) => [{ keys, memo: { memoKey: keys.memoKey, keyVersion } }];
 
 const le64 = (v) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(v); return Uint8Array.from(b); };
-/** A session-opened position account's bytes: the owner at 40, then the opener tail (session, created_slot) at 451. */
-function positionData(who, opener) {
-  const data = new Uint8Array(opener ? 491 : 451);
+/** A position account's bytes: the owner at 40, the opener (session, created_slot) at 444, the account's creation slot at 484. */
+function positionData(who, opener, accountSlot = 5_000n) {
+  const data = new Uint8Array(563);
+  data.set(createHash("sha256").update("account:ZkAccount").digest().subarray(0, 8), 0);
   data.set(who.toBytes(), 40);
-  if (opener) { data.set(opener.session.toBytes(), 451); data.set(le64(opener.createdSlot), 483); }
+  if (opener) { data.set(opener.session.toBytes(), 444); data.set(le64(opener.createdSlot), 476); }
+  data.set(le64(accountSlot), 484);
   return data;
 }
 /** A ZkSession's leading fields, as the program lays them out. */
-function sessionData(who, { createdSlot = 77n, expiry = 1000n, opens = 0, max = 3, version = 1 } = {}) {
-  const data = new Uint8Array(298);
+function sessionData(who, { sessionKey = Keypair.generate().publicKey, createdSlot = 77n, expiry = 1000n, opens = 0, max = 3, version = 1 } = {}) {
+  const data = new Uint8Array(330);
   data.set(createHash("sha256").update("account:ZkSession").digest().subarray(0, 8), 0);
   data[8] = version;
   data.set(who.toBytes(), 11);
+  data.set(sessionKey.toBytes(), 43);
   data.set(le64(createdSlot), 107);
   data.set(le64(expiry), 115);
   const view = new DataView(data.buffer);
@@ -83,12 +86,16 @@ function sessionData(who, { createdSlot = 77n, expiry = 1000n, opens = 0, max = 
   view.setUint16(126, opens, true);
   return data;
 }
-const oneAccount = (data, programOwner = programId) => ({ getAccountInfo: async () => (data ? { owner: programOwner, data: Buffer.from(data) } : null) });
+const oneAccount = (data, programOwner = programId, slot = 500) => ({
+  getAccountInfo: async () => (data ? { owner: programOwner, data: Buffer.from(data) } : null),
+  getSlot: async () => slot,
+});
 
 /** A grant after its create_session has landed: the address first, then the keys from the slot the chain recorded. */
 async function granted(masterSecret, createdSlot = 77n) {
   const grant = newSessionGrant({ programId, owner, gate: ok });
-  const got = await sessionGrantKeys({ connection: oneAccount(sessionData(owner, { createdSlot })), programId, owner, masterSecret, session: grant.session, gate: ok });
+  const sessionKey = grant.sessionKey.publicKey;
+  const got = await sessionGrantKeys({ connection: oneAccount(sessionData(owner, { sessionKey, createdSlot })), programId, owner, masterSecret, session: grant.session, sessionKey, gate: ok });
   return { ...grant, ...got };
 }
 
@@ -140,7 +147,7 @@ async function ownerRecovers(keySets, chain) {
     posSecret: got.posSecret, salt: got.salt, side: got.side, N: got.N, C, E, Isnap: 0n, Inow: 0n, Fmax: 0n,
     lo: (E * 9n) / 10n, hi: (E * 11n) / 10n, maintBps: 500n, account: chain.account, owner, seq: 1n, paramsVersion: 1n,
   }));
-  const close = await requestCloseIx(program, { owner, marketId: MARKET_ID, accountId: chain.accountId, remaining: [] });
+  const close = await requestCloseIx(program, { owner, marketId: MARKET_ID, accountId: chain.accountId, accountCreatedSlot: 1n, remaining: [] });
   assert.ok(close[0].keys.some((k) => k.pubkey.equals(owner) && k.isSigner));
   assert.ok(close[0].keys.some((k) => k.pubkey.equals(chain.account)));
   assert.ok(!close[0].keys.some((k) => k.pubkey.equals(chain.grant.sessionKey.publicKey)));
@@ -216,21 +223,54 @@ test("each grant has a new random session key, and needs the open gate to pass",
 });
 
 test("the keys of a grant come from the created_slot on chain, read at confirmed", async () => {
-  const session = Keypair.generate().publicKey;
+  const sessionKey = Keypair.generate().publicKey;
+  const session = sessionAddress(programId, owner, sessionKey);
   const asked = [];
-  const connection = { getAccountInfo: async (k, c) => { asked.push([k.toBase58(), c]); return { owner: programId, data: Buffer.from(sessionData(owner, { createdSlot: 9_000n })) }; } };
-  const o = { connection, programId, owner, masterSecret: 5n, session, gate: ok };
+  const data = () => Buffer.from(sessionData(owner, { sessionKey, createdSlot: 9_000n }));
+  const connection = {
+    getAccountInfo: async (k, c) => { asked.push([k.toBase58(), c]); return { owner: programId, data: data() }; },
+    getSlot: async (c) => { asked.push(["slot", c]); return 999; },
+  };
+  const o = { connection, programId, owner, masterSecret: 5n, session, sessionKey, gate: ok };
   const got = await sessionGrantKeys(o);
   assert.equal(got.createdSlot, 9_000n);
   assert.deepEqual(got.keys.memoKey, deriveSessionKeys(5n, { session, createdSlot: 9_000n }).memoKey);
-  assert.deepEqual(asked, [[session.toBase58(), "confirmed"]]);
+  assert.deepEqual(asked, [[session.toBase58(), "confirmed"], ["slot", "confirmed"]]);
   const refused = (data, programOwner) => assert.rejects(sessionGrantKeys({ ...o, connection: oneAccount(data, programOwner) }), /trading session/);
   await refused(null);
-  await refused(sessionData(owner), Keypair.generate().publicKey);
-  await refused(sessionData(Keypair.generate().publicKey));
-  await refused(sessionData(owner, { version: 2 }));
-  await refused(new Uint8Array(298));
+  await refused(sessionData(owner, { sessionKey }), Keypair.generate().publicKey);
+  await refused(sessionData(Keypair.generate().publicKey, { sessionKey }));
+  await refused(sessionData(owner, { sessionKey, version: 2 }));
+  await refused(new Uint8Array(330));
+  await refused(sessionData(owner, { sessionKey }).subarray(0, 127));
   await assert.rejects(sessionGrantKeys({ ...o, gate: { ok: false, reason: "set-up-first" } }), /set up a passkey/);
+});
+
+test("a grant's keys are derived only for the session of the expected session key", async () => {
+  const sessionKey = Keypair.generate().publicKey, other = Keypair.generate().publicKey;
+  const session = sessionAddress(programId, owner, sessionKey);
+  const ask = (o) => sessionGrantKeys({ connection: oneAccount(sessionData(owner, { sessionKey })), programId, owner, masterSecret: 5n, session, sessionKey, gate: ok, ...o });
+  await ask({});
+  // The address is not the one of this owner and key.
+  await assert.rejects(ask({ sessionKey: other }), /trading session/);
+  await assert.rejects(ask({ sessionKey: other, connection: oneAccount(sessionData(owner, { sessionKey: other })) }), /trading session/);
+  await assert.rejects(ask({ session: Keypair.generate().publicKey }), /trading session/);
+  // The account names another key.
+  await assert.rejects(ask({ connection: oneAccount(sessionData(owner, { sessionKey: other })) }), /trading session/);
+});
+
+test("an expired or disabled session gives no keys, and neither does an unread slot", async () => {
+  const sessionKey = Keypair.generate().publicKey;
+  const session = sessionAddress(programId, owner, sessionKey);
+  const at = (expiry, slot) => sessionGrantKeys({ connection: oneAccount(sessionData(owner, { sessionKey, expiry }), programId, slot), programId, owner, masterSecret: 5n, session, sessionKey, gate: ok });
+  await at(1000n, 999);
+  await assert.rejects(at(1000n, 1000), /expired or was disabled/);
+  await assert.rejects(at(1000n, 1001), /expired or was disabled/);
+  await assert.rejects(at(0n, 999), /expired or was disabled/);
+  for (const getSlot of [async () => { throw new Error("rpc"); }, async () => undefined, async () => NaN]) {
+    const connection = { ...oneAccount(sessionData(owner, { sessionKey })), getSlot };
+    await assert.rejects(sessionGrantKeys({ connection, programId, owner, masterSecret: 5n, session, sessionKey, gate: ok }), /current slot/);
+  }
 });
 
 test("the session's keys open and read none of the owner's other positions", async () => {
@@ -257,10 +297,27 @@ test("the session's keys open and read none of the owner's other positions", asy
 const session = Keypair.generate().publicKey;
 const opener = { session, createdSlot: 4_242n };
 
-test("the opener is read from bytes 451 to 491 of a session-opened account only", () => {
+test("the opener is read from its fields; a zero opener is the owner's own", () => {
   assert.deepEqual(readOpener(positionData(owner, opener)), opener);
   assert.equal(readOpener(positionData(owner)), null);
-  assert.equal(readOpener(new Uint8Array(491)), null);
+  assert.equal(readOpener(positionData(owner, opener).subarray(0, 491)), null, "too short to be this layout");
+});
+
+test("a decoded account names its own opener; a zero opener is the owner's own", () => {
+  const n = (x) => ({ toString: () => String(x) });
+  assert.deepEqual(openerOf({ openerSession: opener.session, openerCreatedSlot: n(opener.createdSlot) }), opener);
+  assert.equal(openerOf({ openerSession: PublicKey.default, openerCreatedSlot: n(0) }), null);
+});
+
+test("the offsets the client reads are the IDL's", async () => {
+  const coder = program.coder.accounts;
+  const bytes = await coder.encode("zkAccount", {
+    ...coder.decode("zkAccount", Buffer.from(positionData(owner))),
+    openerSession: session, openerCreatedSlot: new anchor.BN(4_242), createdSlot: new anchor.BN(9_999),
+  });
+  assert.equal(bytes.length, 563);
+  assert.deepEqual(readOpener(bytes), opener);
+  assert.equal(Buffer.from(bytes).readBigUInt64LE(484), 9_999n);
 });
 
 /** getProgramAccounts over fixed accounts, honouring the filters it is given. */
@@ -274,11 +331,22 @@ function chain(accounts) {
   };
 }
 
-test("sessionOpeners lists the owner's session-opened accounts with their sessions and slots", async () => {
-  const zkAccount = (who, o) => ({ pubkey: Keypair.generate().publicKey, data: positionData(who, o) });
-  const mine = zkAccount(owner, opener);
-  const got = await sessionOpeners(chain([mine, zkAccount(owner), zkAccount(Keypair.generate().publicKey, opener)]), programId, owner);
-  assert.deepEqual([...got], [[mine.pubkey.toBase58(), opener]]);
+test("sessionOpeners lists the owner's session-opened accounts with their sessions, slots and the account's own creation slot", async () => {
+  const zkAccount = (who, o, slot) => ({ pubkey: Keypair.generate().publicKey, data: positionData(who, o, slot) });
+  const mine = zkAccount(owner, opener, 6_000n);
+  // Same size and same bytes at the owner's offset, but not a ZkAccount.
+  const other = zkAccount(owner, opener);
+  other.data.fill(0, 0, 8);
+  const got = await sessionOpeners(chain([mine, other, zkAccount(owner), zkAccount(Keypair.generate().publicKey, opener)]), programId, owner);
+  assert.deepEqual([...got], [[mine.pubkey.toBase58(), { ...opener, accountSlot: 6_000n }]]);
+});
+
+test("an opener applies only to the life of the account it was read from", () => {
+  const openers = new Map([["a", { ...opener, accountSlot: 6_000n }]]);
+  assert.deepEqual(openerFor(openers, "a", 6_000n), opener);
+  assert.deepEqual(openerFor(openers, "a", new anchor.BN(6_000)), opener, "as anchor decodes it");
+  assert.equal(openerFor(openers, "a", 6_001n), null);
+  assert.equal(openerFor(openers, "b", 6_000n), null);
 });
 
 test("a failed session lookup keeps what was read before and says so, without failing the scan", async () => {
@@ -304,6 +372,12 @@ test("liveSessions lists the owner's sessions that can still open", async () => 
   // A session of a version this client cannot read counts as live.
   const newer = zkSession(owner, { expiry: 0n, version: 2 });
   assert.deepEqual((await liveSessions(chain([newer]), programId, owner, 500)).map(String), [newer.pubkey.toBase58()]);
+  // Too short to be a session: skipped, whatever its bytes say.
+  for (const version of [1, 2]) {
+    const short = zkSession(owner, { version });
+    short.data = short.data.subarray(0, 127);
+    assert.deepEqual(await liveSessions(chain([short, live]), programId, owner, 500).then((l) => l.map(String)), [live.pubkey.toBase58()]);
+  }
 });
 
 test("the previous key is not dropped while a session-opened position was opened with keys derived from it", async () => {
@@ -331,8 +405,10 @@ test("the page's scan tries the session's keys for an account a session opened",
 });
 
 test("the page keeps the previous key, and seals the sign-in key, while a trading session is live", () => {
-  assert.match(between("async function manageDropOld(", "function manageCancel("), /session: openers\.get\(/);
-  assert.match(between("async function manageDropOld(", "function manageCancel("), /sessionIsLive\(\)/);
+  // The opener comes from the account decoded for the decision, not from a second read.
+  assert.match(between("async function manageDropOld(", "function manageCancel("), /session: openerOf\(account\)/);
+  assert.doesNotMatch(between("async function manageDropOld(", "function manageCancel("), /sessionOpeners\(/);
+  assert.match(between("async function manageDropOld(", "function manageCancel("), /sessionIsLive\(at\.connection\)/);
   assert.match(between("async function setupBlocker(", "class SetupBlocked"), /sessionIsLive\(\)/);
   assert.match(between("async function sessionIsLive(", "\n}"), /liveSessions\(/);
 });
@@ -341,7 +417,6 @@ test("both guards check for a live session before they read the accounts", () =>
   const before = (body, a, b) => assert.ok(body.indexOf(a) >= 0 && body.indexOf(b) >= 0 && body.indexOf(a) < body.indexOf(b), `${a} comes before ${b}`);
   const drop = between("async function manageDropOld(", "function manageCancel(");
   before(drop, "sessionIsLive(at.connection)", "zkAccount.all(");
-  before(drop, "sessionIsLive(at.connection)", "sessionOpeners(");
   before(between("async function setupBlocker(", "class SetupBlocked"), "sessionIsLive()", "accountsOf(");
 });
 

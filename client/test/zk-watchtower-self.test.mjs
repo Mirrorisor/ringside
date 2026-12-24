@@ -21,11 +21,11 @@ function chainAccount(over = {}) {
   return {
     address: ACCT, owner: OWNER, market: MARKET, accountId: 7n, status: "Open", seq: 40n, commitment: Uint8Array.from(commitment), paramsVersion: 3,
     rangeWidthsBps: [1500, 2500, 4000], lo, hi, rangeExpiry: NOW + 20 * 3600, outOfRangeSince: 0, rangeLifetimeSecs: LIFETIME,
-    refreshSlackSecs: SLACK_SECS, collateral: 1_000_000_000n, entryQ64: usd(150), fundingSnapshot: 0n, maintBps: 500, ...over,
+    refreshSlackSecs: SLACK_SECS, collateral: 1_000_000_000n, entryQ64: usd(150), fundingSnapshot: 0n, maintBps: 500, createdSlot: 777n, ...over,
   };
 }
 const market = (over = {}) => ({ address: MARKET, id: 1, mark: usd(150), ratePerHour: 0n, maxRatePerHour: MAX_RATE, fundingIndex: 0n, lastFundingTs: NOW - 10, ...over });
-const state = (a = {}, m = {}, e = {}) => ({ account: chainAccount(a), market: market(m), entry: { refresher: KEY, commitment: Uint8Array.from(commitment), ...e } });
+const state = (a = {}, m = {}, e = {}) => ({ account: chainAccount(a), market: market(m), entry: { refresher: KEY, commitment: Uint8Array.from(commitment), accountCreatedSlot: 777n, ...e } });
 
 test("self: sealed openings round trip, and a wrong passphrase or a changed byte is refused", () => {
   const sealed = sealOpenings([opening()], PASS);
@@ -50,6 +50,8 @@ test("self: plan skips what is not due and alerts on what it cannot refresh", ()
   assert.equal(planSelf(opening(), state({ status: "PendingClose" }), [KEY], NOW).reason, "pendingClose");
   assert.equal(planSelf(opening({ market: OTHER }), state(), [KEY], NOW).reason, "wrongMarket");
   assert.equal(planSelf(opening(), state({}, {}, { refresher: OTHER }), [KEY], NOW).reason, "notDelegated");
+  // A delegation recorded for another creation slot at this address, with the same commitment, is not this account's.
+  assert.equal(planSelf(opening(), state({}, {}, { accountCreatedSlot: 776n }), [KEY], NOW).reason, "notDelegated");
   assert.equal(planSelf(opening(), { ...state(), entry: undefined }, [KEY], NOW).reason, "notDelegated");
   assert.equal(planSelf(opening(), state({}, { mark: undefined }), [KEY], NOW).reason, "noMark");
   // Mark moved to the range's edge: due, and a range around the new mark is picked.

@@ -98,6 +98,8 @@ export interface ZkAccountView {
   closeIndex?: bigint;
   /** Opened under another proof version or other verifying keys than the program's: no proof for it can verify, so it can only be refunded. */
   outdated?: boolean;
+  /** The slot the account was created in (`created_slot`): an address used again holds an account with a later one. */
+  createdSlot?: number;
 }
 
 /**
@@ -304,6 +306,12 @@ export class KeeperBackoff {
     const k = typeof account === "string" ? account : account.toBase58();
     return (this.until.get(k) ?? 0) >= this.pass;
   }
+  /** Drops everything counted against `account`. */
+  forget(account: PublicKey | string): void {
+    const k = typeof account === "string" ? account : account.toBase58();
+    this.fails.delete(k);
+    this.until.delete(k);
+  }
   /** `failed` = a non-benign failure. Returns true when this failure tripped the backoff. */
   record(account: PublicKey | string, failed: boolean): boolean {
     const k = typeof account === "string" ? account : account.toBase58();
@@ -483,6 +491,7 @@ export function accountView(address: PublicKey, raw: any, proof?: ProofId): ZkAc
     claimWindowSecs: n(raw.claimWindowSecs), settleWindowSecs: n(raw.settleWindowSecs),
     closeMarkQ64: raw.closeMarkQ64 === undefined ? undefined : b(raw.closeMarkQ64), closeIndex: raw.closeIndex === undefined ? undefined : b(raw.closeIndex),
     outdated: proofOutdated(raw, proof),
+    createdSlot: raw.createdSlot === undefined ? undefined : n(raw.createdSlot),
   };
 }
 
@@ -535,6 +544,20 @@ export class KeeperMemory {
   readonly unusableClose = new Set<string>();
   /** `market:account` whose action failed in a shared transaction: sent alone until it succeeds (keeper-batch.ts). */
   readonly solo = new Set<string>();
+  /** `market:account` -> the creation slot of the account the entries keyed by address alone belong to. */
+  private readonly lives = new Map<string, number>();
+  /** Drops what is remembered by address alone (`alerted`, `solo`, the backoff) once that address no longer holds the same account. */
+  renew(marketId: number, views: ZkAccountView[], backoff?: KeeperBackoff): void {
+    const held = new Map(views.map((v) => [`${marketId}:${v.address.toBase58()}`, v.createdSlot]));
+    for (const [k, life] of this.lives) {
+      if (!k.startsWith(`${marketId}:`) || held.get(k) === life) continue;
+      this.lives.delete(k);
+      this.alerted.delete(k);
+      this.solo.delete(k);
+      backoff?.forget(k.slice(k.indexOf(":") + 1));
+    }
+    for (const [k, life] of held) if (life !== undefined) this.lives.set(k, life);
+  }
   /** The cluster refused a v1 transaction: legacy from then on. */
   v1Off = false;
   /** Keeps only this market's entries for clocks still running and opens still pending. */
@@ -731,6 +754,7 @@ async function executeMarket(conn: Connection, program: ZkProgram, mv: ZkMarketV
   const log = opts.log ?? (() => {});
   const tagM = `m${mv.id} `;
   const resolveStuck = opts.resolveStuck === true && mv.authority !== undefined && mv.authority.equals(signer.publicKey);
+  opts.memory?.renew(mv.id, views, opts.backoff);
   let planned = selectActions(planActions({ slot, now, mark: mv.markQ64 ?? 0n, markSlot: mv.markSlot ?? 0, markTs: mv.markTs, market: mv, accounts: views, ext, resolveStuck, unusableClose: opts.memory?.unusableClose }), opts.backoff, opts.maxActions ?? 20);
   // repay_insurance at most hourly per market, counted from the last one that landed (a failed send is tried again next pass).
   const lastRepay = opts.memory?.lastRepay.get(mv.id);

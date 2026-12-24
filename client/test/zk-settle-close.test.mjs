@@ -124,7 +124,7 @@ test("the combined instructions are the settle's followed by the ordinary close"
   const idl = JSON.parse(readFileSync(new URL("../../target/idl/ringside_zk_perps.json", import.meta.url)));
   const owner = Keypair.generate().publicKey;
   const program = zkProgram({ connection: {} }, new PublicKey(idl.address), idl);
-  const p = { owner, marketId: 1, accountId: 7n, dest: Keypair.generate().publicKey, p: 1n, proof: { a: new Uint8Array(48), b: new Uint8Array(96), c: new Uint8Array(48) } };
+  const p = { owner, marketId: 1, accountId: 7n, accountCreatedSlot: 500n, dest: Keypair.generate().publicKey, p: 1n, proof: { a: new Uint8Array(48), b: new Uint8Array(96), c: new Uint8Array(48) } };
   const alone = await settleIx(program, p), both = await settleAndCloseIx(program, p), [close] = await closeAccountIx(program, p);
   assert.equal(both.length, alone.length + 1);
   assert.deepEqual(both.at(-2).data, alone.at(-1).data);

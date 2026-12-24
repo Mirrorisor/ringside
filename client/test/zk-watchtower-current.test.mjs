@@ -168,7 +168,7 @@ test("outdated: the builder proves nothing for it, and the self-hosted runner re
   assert.deepEqual(planSelf(o, state(older()), [WT], NOW, undefined, PROOF), { kind: "alert", account: ACCOUNT, reason: "outdated" });
 });
 
-test("outdated: the chain read takes the proof version and fingerprint from a real 451-byte account", async () => {
+test("outdated: the chain read takes the proof version and fingerprint from a real 563-byte account", async () => {
   const program = zkProgram(new AnchorProvider({}, {}, {}), PROGRAM, idl);
   const coder = program.coder.accounts;
   const name = program.idl.accounts.find((x) => x.name.toLowerCase() === "zkaccount").name;
@@ -179,7 +179,7 @@ test("outdated: the chain read takes the proof version and fingerprint from a re
   const raw = Object.fromEntries(def.type.fields.map((f) => [f.name, zero(f.type)]));
   Object.assign(raw, { owner: OWNER, market: MARKET, commitment: [...CM], proofVersion: 1, keysFingerprint: [1, 2, 3, 4, 5, 6, 7, 8] });
   const data = await coder.encode(name, raw);
-  assert.equal(data.length, 451);
+  assert.equal(data.length, 563);
   const conn = {
     getMultipleAccountsInfo: async (ks) => ks.map((k) => (k.equals(ACCOUNT) ? { owner: PROGRAM, data } : null)),
     getSlot: async () => 1, getBlockTime: async () => NOW,

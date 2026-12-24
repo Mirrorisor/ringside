@@ -63,7 +63,7 @@ function chainState(over = {}) {
       rangeLifetimeSecs: 86_400, refreshSlackSecs: 120, collateral: BigInt(I.C), entryQ64: BigInt(I.E), fundingSnapshot: BigInt(I.Isnap),
       maintBps: Number(I.maintBps), ...(over.account ?? {}),
     },
-    entry: "entry" in over ? over.entry : { refresher: WT, commitment: Uint8Array.from(COMMITMENT) },
+    entry: "entry" in over ? over.entry : { refresher: WT, commitment: Uint8Array.from(COMMITMENT), accountCreatedSlot: over.account?.createdSlot },
     market: { address: MARKET, mark: ANCHOR, ratePerHour: 0n, maxRatePerHour: MAX_RATE, fundingIndex: 0n, lastFundingTs: NOW - 5, ...(over.market ?? {}) },
   };
 }
@@ -262,6 +262,40 @@ test("the directory store survives a restart, replaces atomically and sets aside
     assert.equal(readdirSync(dir).filter((f) => f.endsWith(".tmp")).length, 0);
     assert.equal(t.delete(ACCOUNT), true);
     assert.equal(new LadderDir(dir).size(), 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an upload is stored with the account's creation slot, and the same bytes are checked again for a later account", async () => {
+  const account = { createdSlot: 77n };
+  const d = deps({ chain: { account } });
+  const l = ladder();
+  assert.equal((await run(l, d)).ok, true);
+  assert.equal(d.store.get(ACCOUNT).life, 77n);
+  const checked = d.calls.length;
+  assert.equal((await run(l, d, upload(l, NOW + 1))).ok, true);
+  assert.equal(d.calls.length, checked, "the same account: its proofs were checked when stored");
+  account.createdSlot = 78n;
+  assert.equal((await run(l, d, upload(l, NOW + 2))).ok, true);
+  assert.equal(d.calls.length, 2 * checked);
+  assert.equal(d.store.get(ACCOUNT).life, 78n);
+});
+
+test("the directory store keeps the creation slot across restarts, set aside or not", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wt-life-"));
+  try {
+    new LadderDir(dir).put(encodeLadder(ladder()), NOW, 500, 123_456_789n);
+    const t = new LadderDir(dir);
+    assert.deepEqual([t.get(ACCOUNT).issued, t.get(ACCOUNT).slot, t.get(ACCOUNT).life], [NOW, 500, 123_456_789n]);
+    assert.equal(t.setAside(ACCOUNT, "gone", NOW), true);
+    const u = new LadderDir(dir);
+    assert.equal(u.aside(ACCOUNT).life, 123_456_789n);
+    assert.equal(u.restore(ACCOUNT).life, 123_456_789n);
+    assert.equal(new LadderDir(dir).get(ACCOUNT).life, 123_456_789n);
+    // No slot known: the creation slot is still kept.
+    new LadderDir(dir).put(encodeLadder(ladder()), NOW, 0, 9n);
+    assert.deepEqual([new LadderDir(dir).get(ACCOUNT).slot, new LadderDir(dir).get(ACCOUNT).life], [0, 9n]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

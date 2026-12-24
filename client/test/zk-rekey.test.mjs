@@ -466,3 +466,16 @@ test("a closed keyring settles a pending change once its blockhash has expired",
 test("a scan that ends with no keys held is dropped", () => {
   assert.match(between("const dispatch = ", "\n"), /"scanned" && !keys\) return/);
 });
+
+test("no chain read is waited for between a tap and a passkey prompt that it can be moved past", () => {
+  assert.match(between("async function layoutRefused(", "\n}"), /if \(!beforePrompt\) await read/);
+  assert.match(between("async function setupBegin(", "\n}"), /layoutRefused\(true\)/);
+  const unlock = between("async function unlockWith(", "\n}");
+  before(unlock, "const layout = programConfirmed()", "await open(keyringData)");
+  before(unlock, "await open(keyringData)", "await layout");
+  const add = between("async function manageAddPasskey(", "\n}");
+  assert.match(add, /freshKeyring\(same, true\)/);
+  before(add, "await addPasskey(", "await layoutRefused()");
+  before(add, "await layoutRefused()", "putKeyringEnvelopeIx(");
+  assert.doesNotMatch(between("async function rekeyKeep(", "\n}"), /layoutRefused|programConfirmed|freshKeyring|readKeyring/);
+});

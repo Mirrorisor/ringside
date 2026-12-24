@@ -76,7 +76,7 @@ pub mod ringside_zk_perps {
         e.sweep_floor_reward = 0;
         e.pending_authority = Pubkey::default();
         e.paused = false;
-        e._reserved = [0u8; 22];
+        e._reserved = [0u8; 86];
         Ok(())
     }
 
@@ -575,8 +575,9 @@ pub mod ringside_zk_perps {
     /// Owner only: lets `refresher` move this position's range with `refresh_delegated`, for example a
     /// keeper that refreshes while the owner is offline. One delegate per position; call again to replace it
     /// after `clear_refresher`. The delegate gets no other power over the position.
-    pub fn set_refresher(ctx: Context<SetRefresher>, refresher: Pubkey) -> Result<()> {
+    pub fn set_refresher(ctx: Context<SetRefresher>, refresher: Pubkey, account_created_slot: u64) -> Result<()> {
         let a = &ctx.accounts.account;
+        require_account(a, account_created_slot)?;
         a.require_current_proof()?;
         require!(refresher != a.owner, ZkError::RefresherIsOwner);
         require!(matches!(a.status, Status::PendingOpen | Status::Open), ZkError::WrongStatus);
@@ -586,18 +587,22 @@ pub mod ringside_zk_perps {
         r.refresher = refresher;
         r.commitment = a.commitment;
         r.bump = ctx.bumps.refresher_entry;
+        r.account_created_slot = a.created_slot;
         Ok(())
     }
 
-    /// Owner only: removes the delegate and returns the rent. Works after the position is closed too.
-    pub fn clear_refresher(_ctx: Context<ClearRefresher>) -> Result<()> {
+    /// Owner only: removes the delegate and returns the rent. Works after the position is closed too, so it does not load the position:
+    /// `account_created_slot` is checked against the one the entry recorded.
+    pub fn clear_refresher(ctx: Context<ClearRefresher>, account_created_slot: u64) -> Result<()> {
+        require!(ctx.accounts.refresher_entry.account_created_slot == account_created_slot, ZkError::AccountStale);
         Ok(())
     }
 
     /// The position's refresh delegate only: the same as `refresh`. The proof still binds the position's
     /// owner, account, `seq` and terms, so it is exactly the proof the owner would have sent.
     pub fn refresh_delegated(ctx: Context<RefreshDelegated>, lo: u128, hi: u128, i_proof: u128, proof: ZkProof) -> Result<()> {
-        require!(ctx.accounts.refresher_entry.commitment == ctx.accounts.account.commitment, ZkError::RefresherStale);
+        let (entry, a) = (&ctx.accounts.refresher_entry, &ctx.accounts.account);
+        require!(entry.commitment == a.commitment && entry.account_created_slot == a.created_slot, ZkError::RefresherStale);
         let key = ctx.accounts.account.key();
         do_refresh(&mut ctx.accounts.market, &mut ctx.accounts.account, key, ctx.remaining_accounts, lo, hi, i_proof, &proof)
     }
@@ -608,7 +613,8 @@ pub mod ringside_zk_perps {
     /// exit look like an early one. A price the source cannot give right now is skipped (stale; on Pyth also an unusable update in the pinned
     /// feed account); any other price error fails the request. On a launch (`PerpsMarket`) market an anchor that is stale or not yet rolled to the
     /// current TWAP window fails with `StaleAnchor` instead: crank the perps market in the same transaction first.
-    pub fn request_close(ctx: Context<RequestClose>) -> Result<()> {
+    pub fn request_close(ctx: Context<RequestClose>, account_created_slot: u64) -> Result<()> {
+        require_account(&ctx.accounts.account, account_created_slot)?;
         do_request_close(&ctx.accounts.market, &mut ctx.accounts.account, ctx.remaining_accounts)
     }
 
@@ -732,7 +738,7 @@ pub mod ringside_zk_perps {
     /// Same bookkeeping as `fill_close` at the current mark, priced at the mark alone for every status (the launch fill rule does not
     /// apply); the owner keeps the right to claim (with the penalty) until the claim window ends. A `PendingClose` position whose close
     /// was requested while it was still in range and unexpired is forfeited with no penalty and the settle window instead.
-    /// The keeper is paid `keeper_reward` (or what insurance holds).
+    /// The keeper is paid `keeper_reward`, up to the open fee the position paid and to what insurance holds.
     pub fn forfeit(ctx: Context<Forfeit>) -> Result<()> {
         let clock = Clock::get()?;
         let m = &mut ctx.accounts.market;
@@ -772,7 +778,7 @@ pub mod ringside_zk_perps {
         a.status = Status::Forfeited;
         m.open_accounts = m.open_accounts.checked_sub(1).ok_or(ZkError::Overflow)?;
         emit_private_ok(m.key(), m);
-        let reward = m.keeper_reward.min(m.insurance);
+        let reward = m.keeper_reward.min(a.open_fee_paid).min(m.insurance);
         m.insurance -= reward;
         if reward == 0 {
             return Ok(());
@@ -843,8 +849,8 @@ pub mod ringside_zk_perps {
     }
 
     /// Owner only: closes a `Done` account and returns its rent to the owner (the `account_id` can be reused).
-    pub fn close_account(_ctx: Context<CloseAccount>) -> Result<()> {
-        Ok(())
+    pub fn close_account(ctx: Context<CloseAccount>, account_created_slot: u64) -> Result<()> {
+        require_account(&ctx.accounts.account, account_created_slot)
     }
 
     /// Owner only: creates the owner's keyring (`["zkkeyring", owner]`) with its salt, sealed secrets and 1 to
@@ -945,7 +951,7 @@ pub mod ringside_zk_perps {
         s.markets = [Pubkey::default(); SESSION_MAX_MARKETS];
         s.markets[..markets.len()].copy_from_slice(&markets);
         s.max_per_open = max_per_open;
-        s.reserved = [0; 32];
+        s.reserved = [0; 64];
         s.max_tier_index = max_tier_index;
         s.max_opens = max_opens;
         s.opens = 0;
@@ -969,10 +975,12 @@ pub mod ringside_zk_perps {
 
     /// Owner only: ends a session at once, without moving money (so it works even if the float account is frozen). The
     /// key can open and manage nothing afterwards. `revoke_session` returns the float and rent whenever that can be done.
-    pub fn disable_session(ctx: Context<DisableSession>) -> Result<()> {
+    /// `session_created_slot` is the slot the session was created in; this works in that slot too.
+    pub fn disable_session(ctx: Context<DisableSession>, session_created_slot: u64) -> Result<()> {
         let info = ctx.accounts.session.to_account_info();
         let s = load_session_head(&info)?;
         require_keys_eq!(ctx.accounts.owner.key(), s.owner, anchor_lang::error::ErrorCode::ConstraintHasOne);
+        require!(s.created_slot == session_created_slot, ZkError::SessionStale);
         let mut data = info.try_borrow_mut_data()?;
         let expiry = data
             .get_mut(SESSION_EXPIRY_AT..SESSION_EXPIRY_AT + 8)
@@ -1073,14 +1081,8 @@ pub mod ringside_zk_perps {
         let acc = &mut *ctx.accounts;
         let paid = do_request_open(&mut acc.market, &mut acc.ext, &mut acc.account, owner, bump, ctx.remaining_accounts, &terms, &proof)?;
         require!(paid == tier, ZkError::BadTier);
-        {
-            // Record the opener in the tail (the account was created with room for it, zero-filled).
-            let ai = ctx.accounts.account.to_account_info();
-            let mut data = ai.try_borrow_mut_data()?;
-            let at = OPENER_TAIL_AT;
-            data[at..at + 32].copy_from_slice(ctx.accounts.session.key().as_ref());
-            data[at + 32..at + OPENER_TAIL_LEN].copy_from_slice(&ctx.accounts.session.created_slot.to_le_bytes());
-        }
+        ctx.accounts.account.opener_session = ctx.accounts.session.key();
+        ctx.accounts.account.opener_created_slot = ctx.accounts.session.created_slot;
         let sb = [session_bump];
         let seeds: &[&[u8]] = &[ZK_SESSION_SEED, owner.as_ref(), session_key.as_ref(), &sb];
         token::transfer(
@@ -1106,7 +1108,7 @@ pub mod ringside_zk_perps {
         proof: ZkProof,
         session_created_slot: u64,
     ) -> Result<()> {
-        check_session_action(&ctx.accounts.session, &ctx.accounts.account, session_created_slot)?;
+        check_session_action(&ctx.accounts.session, &ctx.accounts.market, &ctx.accounts.account, session_created_slot)?;
         let key = ctx.accounts.account.key();
         do_refresh(&mut ctx.accounts.market, &mut ctx.accounts.account, key, ctx.remaining_accounts, lo, hi, i_proof, &proof)
     }
@@ -1114,18 +1116,18 @@ pub mod ringside_zk_perps {
     /// The session key only, while the session lasts: `request_close` for a position of the owner's that the session may manage. It runs
     /// `request_close`'s own body, so pass the market's price account the same way: the request updates the out-of-range clock, and on a
     /// launch market a stale anchor fails with `StaleAnchor`.
-    pub fn request_close_session(ctx: Context<SessionPosition>, session_created_slot: u64) -> Result<()> {
-        check_session_action(&ctx.accounts.session, &ctx.accounts.account, session_created_slot)?;
+    pub fn request_close_session(ctx: Context<SessionPosition>, session_created_slot: u64, account_created_slot: u64) -> Result<()> {
+        check_session_action(&ctx.accounts.session, &ctx.accounts.market, &ctx.accounts.account, session_created_slot)?;
+        require_account(&ctx.accounts.account, account_created_slot)?;
         // A close request needs no proof, so the key alone could make it: only for what this session opened, `manage_all` or not.
-        let opener = read_opener(&ctx.accounts.account.to_account_info().try_borrow_data()?);
-        ctx.accounts.session.check_opener(&ctx.accounts.session.key(), opener)?;
+        ctx.accounts.session.check_opener(&ctx.accounts.session.key(), &ctx.accounts.account)?;
         do_request_close(&ctx.accounts.market, &mut ctx.accounts.account, ctx.remaining_accounts)
     }
 
     /// The session key only, while the session lasts: `settle` for a position of the owner's that the session may manage. `dest` must
     /// be the owner's associated token account for the market's mint, and the proof binds the owner and `dest` as for `settle`.
     pub fn settle_session(ctx: Context<SettleSession>, p: u64, proof: ZkProof, session_created_slot: u64) -> Result<()> {
-        check_session_action(&ctx.accounts.session, &ctx.accounts.account, session_created_slot)?;
+        check_session_action(&ctx.accounts.session, &ctx.accounts.market, &ctx.accounts.account, session_created_slot)?;
         // F-Z3: `do_settle` checks the cap first, before the status, window and proof (after the session scope above).
         let owner = ctx.accounts.session.owner;
         let dest = ctx.accounts.dest.key();
@@ -1191,6 +1193,13 @@ pub struct InitMarket<'info> {
     pub vault: Account<'info, TokenAccount>,
     pub token_program: Program<'info, Token>,
     pub system_program: Program<'info, System>,
+}
+
+/// For the instructions that act on a position without a proof: `named` is the creation slot the signer read on the account, so what
+/// was signed for one use of an address applies to that use only.
+fn require_account(a: &ZkAccount, named: u64) -> Result<()> {
+    require!(a.created_slot == named, ZkError::AccountStale);
+    Ok(())
 }
 
 #[derive(Accounts)]
@@ -1600,14 +1609,13 @@ fn load_session_head(info: &AccountInfo) -> Result<SessionHead> {
     Ok(head)
 }
 
-/// What every session action on an existing position checks: the session is live and current, and the position
-/// is one it may manage.
-fn check_session_action(session: &Account<ZkSession>, account: &Account<ZkAccount>, created_slot: u64) -> Result<()> {
+/// What every session action on an existing position checks: the session is live and current, the market is of the
+/// session's mint, and the position is one it may manage.
+fn check_session_action(session: &Account<ZkSession>, market: &ZkMarket, account: &Account<ZkAccount>, created_slot: u64) -> Result<()> {
     session.check_live(Clock::get()?.slot)?;
     session.check_created(created_slot)?;
-    let ai = account.to_account_info();
-    let opener = read_opener(&ai.try_borrow_data()?);
-    session.check_manage(&session.key(), account, opener)
+    require!(market.usdc_mint == session.mint, ZkError::SessionWrongMint);
+    session.check_manage(&session.key(), account)
 }
 
 /// The body of `request_open` and `request_open_session` (one copy, so the two cannot drift): checks the request against the market
@@ -1713,7 +1721,9 @@ fn do_request_open(
     a.closed_ts = clock.unix_timestamp;
     a.bump = bump;
     (a.proof_version, a.keys_fingerprint) = current_proof();
-    a._reserved = [0; 7];
+    (a.opener_session, a.opener_created_slot) = (Pubkey::default(), 0);
+    a.created_slot = clock.slot;
+    a._reserved = [0; 71];
     Ok(tier)
 }
 
@@ -2151,7 +2161,7 @@ pub struct RequestOpenSession<'info> {
     #[account(mut, seeds = [ZK_MARKET_SEED, &market.id.to_le_bytes()], bump = market.bump)]
     pub market: Box<Account<'info, ZkMarket>>,
     #[account(
-        init, payer = session_key, space = OPENER_TAIL_AT + OPENER_TAIL_LEN,
+        init, payer = session_key, space = 8 + ZkAccount::INIT_SPACE,
         seeds = [ZK_ACCOUNT_SEED, market.key().as_ref(), session.owner.as_ref(), &account_id.to_le_bytes()], bump
     )]
     pub account: Box<Account<'info, ZkAccount>>,
