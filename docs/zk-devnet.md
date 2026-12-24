@@ -273,7 +273,7 @@ It is not part of the `zk` profile: it starts only when named with its own profi
 
 It reads `zk-hermes.env` only. Without `ZK_HERMES_FEEDS` there it serves the pilot's SOL, BTC and ETH feeds; for a Pyth-priced market on another feed, set `ZK_HERMES_FEEDS` (every feed to serve) and restart the proxy.
 
-**[droplet]** create its env file. **The key must be one of its own, not the keeper's:** anyone can use up the page's quota, and the keeper needs its own to keep filling and defending. (The command prompts for the key, so it stays out of the shell history.)
+**[droplet]** create its env file. **The key must be one of its own, not the keeper's:** the page's quota is shared by its visitors, and the keeper needs its own to keep filling and defending. (The command prompts for the key, so it stays out of the shell history.)
 
 ```bash
 cd /opt/ringside/ringside/deploy && read -rsp 'Hermes API key: ' K && echo && (umask 077 && printf 'PYTH_API_KEY=%s\n' "$K" > zk-hermes.env); unset K
