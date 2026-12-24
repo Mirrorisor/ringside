@@ -32,7 +32,7 @@ pub enum PriceSource {
     Authority,
     /// Mark = Pyth's price for this feed id, in its quote currency (USD for the crypto feeds), Q64. Read
     /// from the feed's sponsored push-oracle account (shard 0), which only ever moves to newer prices.
-    /// Same size as `PerpsMarket`, so it fits markets created before it existed.
+    /// Same size as `PerpsMarket`.
     Pyth([u8; 32]),
 }
 
@@ -184,8 +184,8 @@ pub struct MarkEntry {
     pub q64: u128,
 }
 
-/// Per-market extension (`["zkmktext", market]`), created by `init_market_ext`. A separate account because `ZkMarket`
-/// has no spare bytes. 8 + 1736 bytes.
+/// Per-market extension (`["zkmktext", market]`), created by `init_market_ext`: the fields that only the instructions which load it
+/// need. 8 + 1736 bytes.
 #[account]
 #[derive(InitSpace)]
 pub struct ZkMarketExt {
@@ -201,14 +201,12 @@ pub struct ZkMarketExt {
     pub mark_seq: u64,
     pub marks: [MarkEntry; MARK_RING_LEN],
     pub bump: u8,
-    /// The keeper reward when the pending sweep was proposed; its floor counts at least this reward (M3). 0 on extensions created
-    /// before this field (taken from `_reserved`, which was zero).
+    /// The keeper reward when the pending sweep was proposed; its floor counts at least this reward (M3).
     pub sweep_floor_reward: u64,
-    /// CR-04: the proposed next market authority (two-step handover), or the default key when none is proposed. Taken from
-    /// the start of the old reserved bytes (zero), so extensions created before this field read "no proposal". Account bytes 1625..1657.
+    /// CR-04: the proposed next market authority (two-step handover), or the default key when none is proposed. Account bytes 1625..1657.
     pub pending_authority: Pubkey,
     /// CR-05: while set, request_open is refused; every other instruction (fills, refunds, refresh, close, settle, forfeit)
-    /// keeps working so traders can always leave. Taken from the old reserved bytes (zero = not paused). Account byte 1657.
+    /// keeps working so traders can always leave. Account byte 1657.
     pub paused: bool,
     /// Zeroed; room for later fields without a resize.
     pub _reserved: [u8; 86],
@@ -1362,7 +1360,7 @@ mod tests {
         validate_params(&p).unwrap();
         p.price_source = PriceSource::Pyth([0u8; 32]);
         assert!(validate_params(&p).is_err());
-        // Markets created before this variant existed need no resizing.
+        // Every variant has the same size.
         assert_eq!(PriceSource::INIT_SPACE, 1 + 32);
         let key = Pubkey::new_unique();
         let old = PriceSource::PerpsMarket(key).try_to_vec().unwrap();
@@ -1827,7 +1825,7 @@ mod tests {
 
     /// CR-04 / CR-05: pending_authority, paused and the reserved bytes are at fixed offsets.
     #[test]
-    fn ext_handover_and_pause_fields_sit_in_the_old_reserved_bytes() {
+    fn ext_handover_pause_and_reserved_bytes_are_at_fixed_offsets() {
         let d = ZkMarketExt::DISCRIMINATOR.to_vec();
         let mut raw = d.clone();
         raw.extend(vec![0u8; ZkMarketExt::INIT_SPACE]);
