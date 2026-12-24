@@ -1,6 +1,6 @@
 // Read-only preflight for upgrading a deployed ZK perps program (docs/zk-bls12381-cutover.md). The deploy scripts run it as their gate
 // (scripts/zk-gate.sh), and stop on a non-zero exit.
-//   node scripts/zk-cutover-check.mjs --rpc <url> --program <programId> [--so <path>] [--idl <path>] [--skip-local] [--strand-accounts] [--allow-new] [--no-markets-yet]
+//   node scripts/zk-cutover-check.mjs --rpc <url> --program <programId> [--so <path>] [--idl <path>] [--skip-local] [--strand-accounts] [--allow-new] [--first-deploy] [--no-markets-yet]
 // Checks, and exits 1 if any fails (also when the RPC cannot be read):
 //   on chain: the id is an upgradeable program (loader-owned program and program data accounts) holding a ZK perps build; it has at least one
 //             ZkMarket (the listed ones and those at the addresses of ids 1 to 64), and each market's liable_accounts equals the number of its
@@ -16,6 +16,7 @@
 // A build given with --so must hold the --program id, for a first deploy and for an upgrade.
 // --allow-new is for a first deploy (nothing to drain): no account at the id and none at its program data address. It still needs --so, a ZK perps
 // build holding every verifying key of vk.rs, and the local key check.
+// --first-deploy is --allow-new that refuses when anything is already at the id, so that a deploy line pasted again stops instead of upgrading.
 // --no-markets-yet passes a deployed program that has no market and no ZkAccount (deployed, not yet set up). It is refused if a market exists.
 // A pass always ends with a line starting READY or OVERRIDE; scripts/zk-gate.sh requires it.
 // It signs and sends nothing, takes no keypair, and prints only public account counts.
@@ -36,7 +37,7 @@ import { provingProblems, zkeyProblem } from "./zk-proving-check.mjs";
 const root = new URL("../../", import.meta.url);
 const p = (rel) => fileURLToPath(new URL(rel, root));
 
-const SWITCHES = ["skip-local", "strand-accounts", "allow-new", "no-markets-yet"];
+const SWITCHES = ["skip-local", "strand-accounts", "allow-new", "first-deploy", "no-markets-yet"];
 const VALUES = ["rpc", "program", "idl", "so"];
 const LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
 function parse(argv) {
@@ -238,10 +239,17 @@ export async function local({ pageDirs = [p("client/app/public/zk"), p("client/d
 /** The whole check. Returns the exit code; only a bad command line throws. `local` is injectable for tests. */
 export async function run(argv, { local: localCheck = local, log = console.log } = {}) {
   const o = parse(argv);
-  if (!o.rpc || !o.program) throw new Error("usage: --rpc <url> --program <programId> [--so <path>] [--idl <path>] [--skip-local] [--strand-accounts] [--allow-new] [--no-markets-yet]");
+  if (!o.rpc || !o.program) throw new Error("usage: --rpc <url> --program <programId> [--so <path>] [--idl <path>] [--skip-local] [--strand-accounts] [--allow-new] [--first-deploy] [--no-markets-yet]");
   const programId = new PublicKey(o.program);
   let r, keys, localProblems;
   try {
+    if (o["first-deploy"]) {
+      if (await new Connection(o.rpc, "confirmed").getAccountInfo(programId)) {
+        log(`NOT READY: ${programId.toBase58()} is already on this cluster, so this is not a first deploy. If the deploy has finished, go on to the next step.`);
+        return 1;
+      }
+      o["allow-new"] = true;
+    }
     r = await onChain(o.rpc, programId, o.idl ?? p("target/idl/ringside_zk_perps.json"), o);
     if (r === null) {
       if (!o["allow-new"]) {

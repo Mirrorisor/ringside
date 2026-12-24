@@ -26,8 +26,8 @@ copies, so the worktree is not built in. It stops every process it started and r
 | Name | Default | Meaning |
 |---|---|---|
 | `WORK` | `/tmp/ringside-restart-rehearsal` | Scratch directory: keys, copies, logs, site |
-| `KEYS` | `/home/claude/zk-keys/circuit-freeze-v1` | Kept BLS12-381 proving files (read only) |
-| `OLD_KEYS` | `/home/claude/zk/zk/build` | The deployed build's BN254 proving files |
+| `KEYS` | `~/zk-devnet/circuit-freeze-v1` | Kept BLS12-381 proving files (read only) |
+| `OLD_KEYS` | `~/zk-devnet/old-proving-files/zk-build` | The deployed build's BN254 proving files |
 | `OLD_REF`, `NEW_REF` | `f66a7f3`, `HEAD` | Commits to rehearse |
 | `CARGO_TARGET_DIR` | `$WORK/target` | Cargo output |
 | `CARGO_LOCK` | `/tmp/ringside-cargo.lock` | Lock held for each cargo build |
@@ -47,7 +47,6 @@ quick check of the script and pages only; after a program change, run it with no
 - Docker commands, the old keeper run from its Docker image, and anything on the droplet.
 - Devnet itself: its rent, feature set, rate limits and price feeds.
 - A real wallet or phone: the wallet is a stub.
-- The `refund_outdated` button (below).
 
 ## Old page: a card can look stale
 
@@ -55,13 +54,7 @@ The deployed page does not redraw the positions list while one of its buttons ha
 "Settle and collect" at `/private-old/` the card can stay on "Closed: settle to collect" although the
 transaction landed. Reload the page. The script does this.
 
-## By hand, not yet tried: the refund button for outdated positions
+## The refund of an outdated position
 
-`refund_outdated` needs a second build of the new program at a later proof version. Do it in a scratch copy
-of the new tree (`$WORK/new` after a run), never in the repo, against a validator that still holds an open
-position of the new program:
-
-1. In `zk/`: `node scripts/new-proof-version.mjs --same-keys "rehearsal"`, then `node scripts/export-vk.mjs`.
-2. Build the program (under the cargo lock) and its IDL, with the same throwaway program id.
-3. On the local validator only, upgrade with `solana program deploy --url http://127.0.0.1:8899 --program-id <throwaway keypair> --buffer <throwaway buffer keypair> <the .so>`.
-4. Rebuild the page from the new IDL, open `/private`, and take the refund on the outdated position.
+The last stage builds the new program once more at the next proof version (same keys), upgrades the local one under an
+open position, rebuilds the page and takes the refund with the page's button.

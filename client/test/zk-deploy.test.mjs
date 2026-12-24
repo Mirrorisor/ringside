@@ -187,7 +187,7 @@ test("the runbooks: the local validator test runs against the new id before the 
   const at = (s) => { const i = d.indexOf(s); assert.ok(i >= 0, s); return i; };
   assert.ok(at("declare_id!") < at("ZK_LOCALNET_PROGRAM_ID=$ID npm run test:zk-int"));
   assert.ok(at("ZK_LOCALNET_PROGRAM_ID=$ID npm run test:zk-int") < at("--program-id ~/zk-devnet/new-program.json"));
-  assert.match(d, /zk-cutover-check\.mjs [^\n]*--so \.\.\/target\/deploy\/ringside_zk_perps\.so --allow-new && cd \.\./);
+  assert.match(d, /zk-cutover-check\.mjs [^\n]*--so \.\.\/target\/deploy\/ringside_zk_perps\.so --first-deploy && cd \.\./);
   for (const [cmd] of d.matchAll(/zk-market-admin\.mjs (block-opens|restore-tiers) --rpc[^`]*?\n```/g)) assert.match(cmd, /--yes/, cmd);
   assert.match(read("zk-devnet.md"), /ZK_LOCALNET_PROGRAM_ID=\$ID npm run test:zk-int/);
   assert.match(readFileSync(new URL("../scripts/zk-localnet.mjs", import.meta.url), "utf8"), /ZK_LOCALNET_PROGRAM_ID/);
@@ -202,8 +202,10 @@ test("path B: the old program's accounts are counted with the old build's IDL, f
 
 test("path B: running the droplet steps again cannot overwrite the kept old page or keeper image", () => {
   const b = pathB();
-  assert.match(b, /docker image inspect ringside-zk-keeper:old >\/dev\/null 2>&1 \|\| docker tag ringside-zk-keeper:local ringside-zk-keeper:old/);
-  assert.match(b, /\[ -e \/opt\/ringside\/zk-pilot-old\/private\.html \] \|\| cp -a \/opt\/ringside\/zk-pilot\/\. \/opt\/ringside\/zk-pilot-old\//);
+  assert.match(b, /docker image inspect ringside-zk-keeper:pre-restart >\/dev\/null 2>&1 \|\| docker tag ringside-zk-keeper:local ringside-zk-keeper:pre-restart/);
+  assert.match(b, /cp -a \/opt\/ringside\/zk-pilot\/\. \/opt\/ringside\/zk-pilot-old\/ && diff -r \/opt\/ringside\/zk-pilot \/opt\/ringside\/zk-pilot-old/, "the kept copy is compared");
+  assert.doesNotMatch(b, /zk-pilot-old\/private\.html \] \|\| cp -a/, "a copy that stopped halfway must not count as kept");
+  assert.doesNotMatch(b, /rm -rf \/opt\/ringside\/zk-pilot/, "the old page is moved, never deleted");
 });
 
 test("first deploys go through a named buffer and no seed phrase is printed", () => {
@@ -267,13 +269,13 @@ test("path B: every market needs a label from ZK_MARKETS, and a label names its 
   assert.throws(() => labelled(rows, "A:SOL"), /market 2 .*no label/);
 });
 
-test("the founder steps are one line each, ask for the new program's address only, and validate the web server before starting it", () => {
+test("the founder steps are one line each, have nothing to fill in, and validate the web server before starting it", () => {
   const d = readFileSync(new URL("../../docs/zk-bls12381-cutover.md", import.meta.url), "utf8");
   const s = d.slice(d.indexOf("### Founder steps, one line each"), d.indexOf("## Mainnet"));
   const blocks = [...s.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1].trimEnd());
   assert.ok(blocks.length >= 20);
   for (const b of blocks) assert.ok(!b.includes("\n"), b.slice(0, 80));
-  assert.deepEqual([...new Set(blocks.join("\n").match(/<[A-Z_0-9]+>/g))], ["<NEW_PROGRAM_ADDRESS>"]);
+  assert.equal(blocks.join("\n").match(/<[A-Za-z_0-9 ]+>/g), null, "nothing to fill in");
   const at = (needle) => blocks.findIndex((b) => b.includes(needle));
   assert.equal(at("zk-cutover-check.mjs"), 1, "the read-only check of the old program comes first, after the settings");
   assert.ok(at("zk-restart-markets.mjs save") < at("zk-restart-markets.mjs block"), "the markets are saved before they are blocked");

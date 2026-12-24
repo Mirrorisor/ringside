@@ -337,6 +337,17 @@ test("a build that does not hold the --program id is refused, for a first deploy
   assert.equal((await check({ statuses: ["done"], elf: program() }, ["--so", "/nowhere.so"])).code, 1, "a build that cannot be read is not passed");
 });
 
+test("--first-deploy passes only while nothing is at the id, and says plainly that the deploy is done", async () => {
+  const so = soFile(program()), flags = ["--first-deploy", "--so", so];
+  const fresh = await check({ deployed: false }, flags);
+  assert.equal(fresh.code, 0, fresh.text);
+  assert.match(fresh.text, /^READY: .*first deploy/m);
+  for (const opts of [{ statuses: [], elf: program(), markets: 0 }, { statuses: ["open"], elf: program() }]) {
+    refused(await check(opts, flags, notNeeded), /is already on this cluster, so this is not a first deploy/);
+  }
+  refused(await check({ deployed: false, leftover: true }, flags), /NOT READY/);
+});
+
 // ---- the scripts that deploy ----
 const sh2 = (args) => new Promise((resolve) => {
   const p = spawn("node", args);
