@@ -87,7 +87,9 @@ for t in old new; do
   mkdir -p "$WORK/$t"
   git -C "$REPO" archive "$ref" | tar -x -C "$WORK/$t"
 done
-for d in old/client new/client new/zk; do [ -d "$WORK/$d/node_modules" ] || (cd "$WORK/$d" && npm ci --silent); done
+for d in old/client new/client new/zk; do # reinstalled when a later run brings other dependencies
+  cmp -s "$WORK/$d/package-lock.json" "$WORK/$d/node_modules/.from-lock" || (cd "$WORK/$d" && npm ci --silent && cp package-lock.json node_modules/.from-lock)
+done
 mkdir -p "$WORK/old/zk/build" && cp -R "$OLD_KEYS"/*_js "$OLD_KEYS"/*_final.zkey "$WORK/old/zk/build/"
 
 say "old program"
@@ -260,7 +262,8 @@ markets() { # <client dir> <program id> : prints "<address1> <address2>"
 }
 read -r OLD_M1 OLD_M2 <<<"$(markets "$WORK/old/client" $OLD_ID)"
 
-page_env() { echo "VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet VITE_RINGSIDE_DOMAIN=localhost:8443 VITE_ZK_RPC=$RPC VITE_ZK_MARKET=1 VITE_ZK_AUTHORITY=$AUTH_PUB VITE_ZK_PROGRAM_ID=$1"; }
+# The pilot build the live site will have: passkeys off (no RP id) and no price proxy, whatever a .env file says.
+page_env() { echo "VITE_ZK_PASSKEY_RP_ID= VITE_ZK_HERMES_PROXY= VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet VITE_RINGSIDE_DOMAIN=localhost:8443 VITE_ZK_RPC=$RPC VITE_ZK_MARKET=1 VITE_ZK_AUTHORITY=$AUTH_PUB VITE_ZK_PROGRAM_ID=$1"; }
 build_page() { (cd "$1" && npm run --silent zk:artifacts >/dev/null && env $(page_env "$2") npx vite build) >"$L/page-build.log" 2>&1 || die "the page build in $1 failed, see $L/page-build.log"; }
 build_page "$WORK/old/client" $OLD_ID
 cp -R "$WORK/old/client/dist-app/." "$WORK/site/zk-pilot/"

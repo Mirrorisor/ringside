@@ -413,11 +413,11 @@ the id, so there is none to compare with). Stop on any other size unless the rel
 . ~/zk-devnet/cutover.env && cd $REPO/client && ZK_LOCALNET_PROGRAM_ID=$ID npm run test:zk-int
 ```
 
-**5. [laptop]** build the new page. 1 minute. Prints `✓ built`. Check `client/.env` holds no other `VITE_ZK_*` value. If the droplet's
+**5. [laptop]** build the new page, with passkeys and the price proxy off. 1 minute. Prints `✓ built`. Check `client/.env` holds no other `VITE_ZK_*` value. If the droplet's
 `zk.env` sets `ZK_CONNECT_SRC`, put that RPC in `RPC` in step 0 instead.
 
 ```bash
-. ~/zk-devnet/cutover.env && cd $REPO/client && npm run zk:artifacts && VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet VITE_RINGSIDE_DOMAIN=app.ringsideperps.com VITE_ZK_PROGRAM_ID=$ID VITE_ZK_RPC=$RPC VITE_ZK_MARKET=1 VITE_ZK_AUTHORITY=$(solana-keygen pubkey ~/zk-devnet/authority.json) npx vite build
+. ~/zk-devnet/cutover.env && cd $REPO/client && npm run zk:artifacts && VITE_ZK_PASSKEY_RP_ID= VITE_ZK_HERMES_PROXY= VITE_PAPER_ONLY=1 VITE_ZK_PILOT=1 VITE_NETWORK=mainnet VITE_RINGSIDE_DOMAIN=app.ringsideperps.com VITE_ZK_PROGRAM_ID=$ID VITE_ZK_RPC=$RPC VITE_ZK_MARKET=1 VITE_ZK_AUTHORITY=$(solana-keygen pubkey ~/zk-devnet/authority.json) npx vite build
 ```
 
 **6. [laptop]** the gates for a first deploy, and the price of it (read only). 1 minute. Two `READY:` lines, the rent for 928469 bytes
@@ -540,6 +540,9 @@ sign-in). After "Settle and collect" there, reload the page: the card can keep s
 ```bash
 docker rm -f zk-keeper-old && rm -rf /opt/ringside/zk-pilot-old/*
 ```
+
+No step starts the price proxy (`zk-hermes`, compose profile `zk-hermes`): every command here names its services, and none uses that
+profile.
 
 **A later page-only change** (the program unchanged): on the laptop bring the release into the `zk-restart` branch
 (`git fetch origin && git merge origin/main`), then run steps 5 and 18 again.

@@ -274,3 +274,12 @@ test("the founder steps are one line each, ask for the new program's address onl
   assert.match(s, /reload the page/);
   for (const [, script] of blocks.join("\n").matchAll(/(?:node |scripts\/)([a-z-]+\.mjs)/g)) assert.ok(existsSync(new URL(`../scripts/${script}`, import.meta.url)), script);
 });
+
+test("the founder steps never start the price proxy, and build the page with it and passkeys off", () => {
+  const d = readFileSync(new URL("../../docs/zk-bls12381-cutover.md", import.meta.url), "utf8");
+  const blocks = [...d.slice(d.indexOf("### Founder steps, one line each"), d.indexOf("## Mainnet")).matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]);
+  for (const b of blocks) {
+    assert.doesNotMatch(b, /zk-hermes|docker compose(?: --profile zk)? up -d(?: --no-build| --build)?\s*(?:&&|$)/m, b.slice(0, 80));
+  }
+  assert.match(blocks.find((b) => b.includes("vite build")), /VITE_ZK_PASSKEY_RP_ID= VITE_ZK_HERMES_PROXY= /);
+});
