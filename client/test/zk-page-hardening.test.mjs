@@ -48,8 +48,11 @@ test("the pilot page's source loads no third-party script, and its CSP allows sc
 
 test("passkeys are off unless the build names a passkey domain that covers the host, and devnet only", async () => {
   const { passkeyGate } = await import("../dist/zk/page/keyring.js");
-  const on = { setting: "ringsideperps.com", hostname: "app.ringsideperps.com", cluster: "devnet", siteOk: true, configured: true };
-  assert.deepEqual(passkeyGate(on), { on: true, rpId: "ringsideperps.com" });
+  const on = { setting: "app.ringsideperps.com", hostname: "app.ringsideperps.com", cluster: "devnet", siteOk: true, configured: true };
+  assert.deepEqual(passkeyGate(on), { on: true, rpId: "app.ringsideperps.com" });
+  // The root domain is not the passkey domain: a build naming it has passkeys off, on the app's host too.
+  assert.equal(passkeyGate({ ...on, setting: "ringsideperps.com" }).on, false, "a build naming the root domain");
+  for (const hostname of ["ringsideperps.com", "www.ringsideperps.com", "app.ringsidperps.com"]) assert.equal(passkeyGate({ ...on, hostname }).on, false, hostname);
   for (const setting of [undefined, "", "  ", "off"]) assert.equal(passkeyGate({ ...on, setting }).on, false, `setting ${setting}`);
   assert.equal(passkeyGate({ ...on, hostname: "example.com" }).on, false);
   assert.equal(passkeyGate({ ...on, cluster: "mainnet" }).on, false);

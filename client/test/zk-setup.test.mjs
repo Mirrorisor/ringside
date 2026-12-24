@@ -47,12 +47,16 @@ test("checkPasskeySite: missing setting, wrong host and subdomains", () => {
   assert.deepEqual(checkPasskeySite("off", "ringside.example"), { ok: false, code: "site-not-set" });
 });
 
-test("Ringside's passkey domain is the root domain and covers the app, not look-alikes", () => {
-  assert.equal(RINGSIDE_PASSKEY_RP_ID, "ringsideperps.com");
-  for (const host of ["ringsideperps.com", "app.ringsideperps.com", "APP.RingsidePerps.com."])
-    assert.deepEqual(checkPasskeySite(RINGSIDE_PASSKEY_RP_ID, host), { ok: true, rpId: "ringsideperps.com" });
-  for (const host of ["ringsidperps.com", "app.ringsidperps.com", "evilringsideperps.com", "ringsideperps.com.evil.example", "localhost"])
-    assert.deepEqual(checkPasskeySite(RINGSIDE_PASSKEY_RP_ID, host), { ok: false, code: "wrong-host" });
+test("Ringside's passkey domain is the app's host: it and hosts under it, nothing else", () => {
+  assert.equal(RINGSIDE_PASSKEY_RP_ID, "app.ringsideperps.com");
+  for (const host of ["app.ringsideperps.com", "APP.RingsidePerps.com.", "pilot.app.ringsideperps.com"])
+    assert.deepEqual(checkPasskeySite(RINGSIDE_PASSKEY_RP_ID, host), { ok: true, rpId: "app.ringsideperps.com" });
+  const refused = {
+    "the root domain": "ringsideperps.com", "a sibling subdomain": "www.ringsideperps.com", "another sibling": "private.ringsideperps.com",
+    "a look-alike": "app.ringsidperps.com", "a suffix look-alike": "evilapp.ringsideperps.com", "a longer domain": "app.ringsideperps.com.evil.example",
+    "a dash look-alike": "app-ringsideperps.com", localhost: "localhost",
+  };
+  for (const [what, host] of Object.entries(refused)) assert.deepEqual(checkPasskeySite(RINGSIDE_PASSKEY_RP_ID, host), { ok: false, code: "wrong-host" }, what);
 });
 
 test("a full set-up: passkey, type-back, sealed keyring that opens both ways to the same root", async () => {

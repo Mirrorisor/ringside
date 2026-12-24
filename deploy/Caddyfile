@@ -69,6 +69,7 @@
 		header >Content-Security-Policy "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self' {$ZK_CONNECT_SRC:https://api.devnet.solana.com wss://api.devnet.solana.com}; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
 		header Cache-Control "no-cache"
 		# Page hardening (passkey plan): passkeys only from this page itself, never from a frame, and no other origin may embed its files.
+		# The passkeys' RP ID is this app's host (app.ringsideperps.com), so every page served on it, not only this one, is trusted with them.
 		header >Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=(), publickey-credentials-get=(self), publickey-credentials-create=(self)"
 		header Cross-Origin-Resource-Policy "same-origin"
 		# Proving keys are not a type Caddy compresses by itself. The page keeps them in Cache Storage, so this only speeds up the first download.
