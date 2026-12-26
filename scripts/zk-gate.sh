@@ -12,12 +12,15 @@ zk_drain_gate() {
   [ "$rc" -eq 0 ] && printf '%s\n' "$out" | tail -n 1 | grep -Eq '^(READY:|OVERRIDE )'
 }
 
-# The zk program reads launch curves behind a perps market at their current size only: a build from this tree must not
-# be deployed while any curve is still the old size (client/scripts/zk-curve-size-check.mjs).
-# zk_curve_gate <repo root> <rpc url>
+# The zk program reads launch curves behind a perps market at their current size only: a build from this tree must not be deployed while
+# a curve is still the old size, unless the program it goes to cannot read one. client/scripts/zk-curve-size-check.mjs decides that from
+# the chain: nothing deployed at the id (a first deploy), or every ZkMarket of the deployed program read and none PerpsMarket-priced.
+# Without a program id it asks for every curve at the current size (devnet.sh, which upgrades the launch program too).
+# zk_curve_gate <repo root> <rpc url> [zk program id]
 zk_curve_gate() {
-  local repo="$1" rpc="$2" out rc=0
-  out=$(node "$repo/client/scripts/zk-curve-size-check.mjs" --rpc "$rpc") || rc=$?
+  local repo="$1" rpc="$2" out rc=0 target=()
+  [ $# -lt 3 ] || target=(--zk-program "$3")
+  out=$(node "$repo/client/scripts/zk-curve-size-check.mjs" --rpc "$rpc" "${target[@]}") || rc=$?
   printf '%s\n' "$out"
   [ "$rc" -eq 0 ] && printf '%s\n' "$out" | tail -n 1 | grep -q '^READY:'
 }

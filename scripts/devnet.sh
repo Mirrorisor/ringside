@@ -43,7 +43,8 @@ if ! have solana; then
   sh -c "$(curl -sSfL https://release.anza.xyz/stable/install)"
 fi
 export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
-if ! have anchor || ! anchor --version | grep -q "$ANCHOR_VERSION"; then
+# Never ask avm's `anchor` anything when the pinned binary is there: the proxy also switches the Solana release (scripts/sbf-common.sh).
+if ! have "$(sbf_anchor_bin)" || ! "$(sbf_anchor_bin)" --version | grep -q "$ANCHOR_VERSION"; then
   say "Installing Anchor $ANCHOR_VERSION (compiles once, takes a few minutes)"
   have avm || cargo install --git https://github.com/solana-foundation/anchor avm --force
   avm install "$ANCHOR_VERSION" && avm use "$ANCHOR_VERSION"
@@ -53,7 +54,7 @@ if ! have node || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ];
   curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
   sudo apt-get install -y nodejs
 fi
-solana --version; anchor --version
+solana --version; "$(sbf_anchor_bin)" --version
 
 # --- Wallet and SOL ------------------------------------------------------------
 # Global CLI default: the public devnet moniker, never $RPC (it may carry an API key, which would
@@ -82,7 +83,7 @@ fi
 
 # --- Build and deploy ------------------------------------------------------------
 say "Generating program keys (first run) and syncing program IDs"
-anchor keys sync
+sbf_anchor keys sync
 # The vault id has one source, the program's declare_id!: the SDK, the IDL and Anchor.toml follow it, or nothing is built.
 node client/scripts/vaults-id.mjs sync
 node client/scripts/vaults-id.mjs check
@@ -92,7 +93,10 @@ say "Building (SBF, SBPFv3)"
 # also deploys it, so it is built here, with the feature, rather than left out (a stale .so must never be deployed).
 # The same goes for the vault program, which is devnet only: without the feature it refuses to create a vault.
 require_sbf_toolchain
-sbf_build -p ringside_launch -- --features devnet && sbf_build -p ringside_perps -- --features devnet && sbf_build -p ringside_zk_perps -- --features devnet && sbf_build -p ringside_vaults -- --features devnet
+sbf_build -p ringside_launch -- --features devnet
+sbf_build -p ringside_perps -- --features devnet
+sbf_build -p ringside_zk_perps -- --features devnet
+sbf_build -p ringside_vaults -- --features devnet
 require_sbpfv3 target/deploy/ringside_launch.so target/deploy/ringside_perps.so target/deploy/ringside_zk_perps.so target/deploy/ringside_vaults.so
 say "Running unit and integration tests"
 cargo test --quiet --workspace --exclude ringside_zk_perps
@@ -102,10 +106,11 @@ say "Checking that no ZK position would be stranded"
 zk_drain_gate . https://api.devnet.solana.com "$(solana address -k target/deploy/ringside_zk_perps-keypair.json)" --so "$PWD/target/deploy/ringside_zk_perps.so" --allow-new $STRAND $NOMARKETS \
   || { echo "Not deploying: the drain check did not pass (see docs/zk-bls12381-cutover.md)." >&2; exit 1; }
 say "Checking that every launch curve is at the current size"
+# No program id here, unlike zk-upgrade.sh: `anchor deploy` also upgrades the launch program, which needs its curves resized anyway.
 zk_curve_gate . https://api.devnet.solana.com \
   || { echo "Not deploying: resize the curves first (bash scripts/upgrade.sh)." >&2; exit 1; }
 say "Deploying to devnet"
-anchor deploy --provider.cluster devnet
+sbf_anchor deploy --provider.cluster devnet
 
 LAUNCH_ID=$(solana address -k target/deploy/ringside_launch-keypair.json)
 PERPS_ID=$(solana address -k target/deploy/ringside_perps-keypair.json)

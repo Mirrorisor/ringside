@@ -5,7 +5,7 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -21,7 +21,7 @@ const STEPS = {
   "6": "solana rent 928469", "7": "scp ~/zk-devnet/cutover.env", "8": "bash backup.sh", "9": "zk-restart-markets.mjs block", "9r": "zk-restart-markets.mjs restore",
   "10": "--name zk-keeper-old", "10r": "up -d --no-build --no-deps zk-keeper &&", "11": "kept copy complete", "12": "git merge --ff-only",
   "12r": "git checkout --detach", "13": "caddy validate", "14": "proving files served as kept", "14r": "up -d --no-build --no-deps caddy",
-  "15": "solana program deploy", "16a": "spl-token mint", "16b": "zk-restart-markets.mjs create", "17": "up -d --no-deps social zk-keeper zk-faucet",
+  "14b": "NOBODY HAS A POSITION TO MOVE", "15": "solana program deploy", "16a": "spl-token mint", "16b": "zk-restart-markets.mjs create", "17": "up -d --no-deps social zk-keeper zk-faucet",
   "17r": "up -d --no-build --no-deps social zk-keeper zk-faucet", "18": "rsync -a dist-app/zk", "20": "old-program-done; echo",
   "21": "old page moved to",
 };
@@ -83,6 +83,7 @@ if (name === "solana-keygen") {
   if (args[0] === "pubkey") { out(read(args[1]) ?? die("no key file")); process.exit(0); }
 }
 if (name === "solana") {
+  if (args[0] === "--version") { out("solana-cli " + read(join(S, "solana-version")) + " (src:0; feat:0, client:Agave)"); process.exit(0); }
   if (args[0] === "address") { out(read(flag("-k")) ?? die("no key file")); process.exit(0); }
   if (args[0] === "account") {
     if (failing) die("Error: AccountNotFound: pubkey=" + args[1] + ": error sending request for url (" + flag("--url") + ")");
@@ -110,6 +111,23 @@ if (name === "spl-token") {
   if (args[0] === "address") { out("Wallet address: x\nAssociated token address: Ata111"); process.exit(0); }
   if (args[0] === "mint") { if (failing) die("mint failed"); appendFileSync(join(S, "mints"), line + "\n"); process.exit(0); }
 }
+if (name === "cargo-build-sbf") {
+  const v = read(join(S, "solana-version"));
+  // as on an install from the Solana CLI: a warning first (on stderr here; the scripts read neither stream for a version)
+  if (args[0] === "--version") { process.stderr.write("warning: This \`cargo-build-sbf\` was installed with the Solana CLI\n"); out("cargo-build-sbf 4.5.0"); }
+  if (args[0] === "--help") out(v.startsWith("2.") ? "Options:" : "      --arch <ARCH>");
+  process.exit(0);
+}
+// \`anchor\` is avm's proxy, which switches the Solana release on every call; \`anchor-0.31.1\` is the binary it keeps.
+if (name === "anchor" || name === "anchor-0.31.1") {
+  if (name === "anchor") put(join(S, "solana-version"), "2.1.0");
+  if (args[0] !== "build") die("stand-in: unexpected call: " + name + " " + line, 127);
+  if (read(join(S, "solana-version")).startsWith("2.")) die("error: unexpected argument '--arch' found");
+  const elf = Buffer.alloc(64); elf.write("\x7fELF", "latin1"); elf.writeUInt32LE(3, 48);
+  mkdirSync("target/deploy", { recursive: true });
+  writeFileSync("target/deploy/ringside_zk_perps.so", Buffer.concat([elf, Buffer.from(/^declare_id.*$/m.exec(readFileSync("programs/ringside_zk_perps/src/lib.rs", "utf8"))[0])]));
+  process.exit(0);
+}
 if (name === "npm") {
   if (args[0] === "run" && args[1] === "zk:artifacts") {
     mkdirSync("app/public/zk", { recursive: true });
@@ -127,7 +145,12 @@ if (name === "npx" && line === "vite build") {
 if (name === "node") {
   if (args[0] === "-p") process.exit(spawnSync(E.FAKE_NODE, args, { stdio: "inherit" }).status);
   const script = basename(args[0]);
-  if (script === "zk-curve-size-check.mjs") { out("READY: every launch curve is at the current size"); process.exit(0); }
+  // every launch curve is still the old size (the real check is run in opening-deploy.test.mjs)
+  if (script === "zk-curve-size-check.mjs") {
+    const zk = args.includes("--zk-program") ? flag("--zk-program") : "";
+    if (!zk || existsSync(join(S, "program-" + zk))) { out("NOT READY: 22 of 22 launch curve(s) are still the old size"); process.exit(1); }
+    out("READY: 22 of 22 launch curve(s) are still the old size, which does not matter here: nothing is deployed at " + zk); process.exit(0);
+  }
   if (script === "zk-cutover-check.mjs") {
     if (args.includes("--first-deploy")) {
       const id = flag("--program");
@@ -135,7 +158,10 @@ if (name === "node") {
       if (!readFileSync(flag("--so"), "utf8").includes(id)) { out("NOT READY: the build does not hold the program id"); process.exit(1); }
       out("READY: first deploy"); process.exit(0);
     }
-    if (existsSync(join(S, "drained"))) { out("READY: every account is Done."); process.exit(0); }
+    if (existsSync(join(S, "drained"))) {
+      out(existsSync(join(S, "blocked")) ? "New opens are blocked on every market." : "New opens are NOT blocked on market(s) 1, 2.");
+      out("READY: every account is Done."); process.exit(0);
+    }
     out("NOT READY: 3 account(s) still need a proof"); process.exit(1);
   }
   if (script === "zk-restart-markets.mjs") {
@@ -212,6 +238,13 @@ const git = (cwd, ...a) => {
 function setUp() {
   put(join(root, "fake.mjs"), FAKE);
   mkdirSync(BIN, { recursive: true });
+  put(join(STATE, "solana-version"), "4.4.1");
+  mkdirSync(join(LAPTOP, ".avm/bin"), { recursive: true });
+  for (const n of ["anchor", "anchor-0.31.1", "cargo-build-sbf"]) {
+    const file = join(n.startsWith("anchor") ? join(LAPTOP, ".avm/bin") : BIN, n);
+    writeFileSync(file, `#!/bin/sh\nexec "${process.execPath}" "${join(root, "fake.mjs")}" ${n} "$@"\n`);
+    chmodSync(file, 0o755);
+  }
   for (const n of ["ssh", "scp", "rsync", "docker", "solana", "solana-keygen", "spl-token", "npm", "npx", "node", "curl", "sleep", "df", "cp", "mv"]) {
     writeFileSync(join(BIN, n), `#!/bin/sh\nexec "${process.execPath}" "${join(root, "fake.mjs")}" ${n} "$@"\n`);
     chmodSync(join(BIN, n), 0o755);
@@ -221,8 +254,8 @@ function setUp() {
   const seed = join(root, "seed"), origin = join(root, "origin.git");
   put(join(seed, ".gitignore"), "target/\nzk/build/\nclient/app/public/zk/\nclient/dist-app/\ndeploy/*.env\n");
   put(join(seed, "programs/ringside_zk_perps/src/lib.rs"), 'use anchor_lang::prelude::*;\ndeclare_id!("ELWP3hF8aae8fkdDrA8bzG22U6bK27WoAfYa2orEV2pF");\n');
-  put(join(seed, "Anchor.toml"), '[programs.localnet]\nringside_zk_perps = "Local1"\n\n[programs.devnet]\nringside_zk_perps = "Dev1"\n\n[programs.mainnet]\n');
-  put(join(seed, "scripts/sbf-common.sh"), 'require_sbf_toolchain() { :; }\nsbf_build() { mkdir -p target/deploy && grep declare_id programs/ringside_zk_perps/src/lib.rs > target/deploy/ringside_zk_perps.so; }\nrequire_sbpfv3() { [ -s "$1" ]; }\n');
+  put(join(seed, "Anchor.toml"), '[toolchain]\nanchor_version = "0.31.1"\n\n[programs.localnet]\nringside_zk_perps = "Local1"\n\n[programs.devnet]\nringside_zk_perps = "Dev1"\n\n[programs.mainnet]\n');
+  put(join(seed, "scripts/sbf-common.sh"), readFileSync(new URL("../../scripts/sbf-common.sh", import.meta.url), "utf8"));
   put(join(seed, "client/package.json"), "{}\n");
   put(join(seed, "zk/package.json"), "{}\n");
   put(join(seed, "deploy/docker-compose.yml"), "services: {}\n");
@@ -271,7 +304,7 @@ function paste(key, { fail = "" } = {}) {
   const r = spawnSync("bash", ["--noprofile", "--norc", "-i"], {
     cwd: home, encoding: "utf8", timeout: 60_000,
     input: `${line.replaceAll("/opt/ringside", OPT)}\necho "__rc=$?"\n`,
-    env: { PATH: `${BIN}:/usr/bin:/bin`, HOME: home, HISTFILE: "/dev/null", PS1: "", PS2: "", FAKE_STATE: STATE, FAKE_OPT: OPT, FAKE_SERVER_HOME: SERVER, FAKE_NODE: process.execPath, FAKE_FAIL: fail },
+    env: { PATH: `${join(home, ".avm/bin")}:${BIN}:/usr/bin:/bin`, HOME: home, HISTFILE: "/dev/null", PS1: "", PS2: "", FAKE_STATE: STATE, FAKE_OPT: OPT, FAKE_SERVER_HOME: SERVER, FAKE_NODE: process.execPath, FAKE_FAIL: fail },
   });
   const text = `${r.stdout}${r.stderr}`;
   assert.doesNotMatch(text, /event not found|syntax error|unexpected call|command not found/, `step ${key}: ${text}`);
@@ -343,8 +376,12 @@ test("the founder steps run as written, twice each, and after stopping halfway",
   assert.match(read(join(DEVNET, "cutover.env")), new RegExp(`^export ID=${id}$`, "m"));
 
   // ---- 1 and 2: the old program's check is expected to fail; nothing is lost by pasting again
+  // from the state an earlier run of step 1 can leave: its branch and release commit, both behind main, and old-size launch curves
+  git(REPO, "checkout", "-qB", "zk-restart", "origin/main~1");
+  put(settingsFile, `${read(settingsFile)}export REL=${git(REPO, "rev-parse", "HEAD")}\n`);
   for (let i = 0; i < 2; i++) assert.match(stops("1"), /3 account\(s\) still need a proof[\s\S]*go on to step 2/);
-  assert.match(read(join(DEVNET, "cutover.env")), /^export REL=[0-9a-f]{40}$/m);
+  assert.equal(git(REPO, "rev-parse", "HEAD"), git(REPO, "rev-parse", "origin/main"));
+  assert.ok(read(settingsFile).trimEnd().endsWith(`export REL=${git(REPO, "rev-parse", "origin/main")}`), "the last release line wins");
   twice("2");
 
   // ---- 3: the old proving files are copied and compared before anything overwrites zk/build
@@ -352,7 +389,17 @@ test("the founder steps run as written, twice each, and after stopping halfway",
   stops("3", { fail: `cp -a zk/build/.` });
   assert.deepEqual(snapshot(build), before, "nothing overwritten while the old files are not safely copied");
   stops("3", { fail: `cp -R ${join(DEVNET, "circuit-freeze-v1")}` });
+  // the Solana version: an old one stops before the build, and so does avm's proxy switching it under a build
+  const solana = join(STATE, "solana-version"), pinned = join(LAPTOP, ".avm/bin/anchor-0.31.1");
+  put(solana, "2.1.0");
+  assert.match(stops("3"), /Solana CLI 2\.1\.0 is active[^\n]*release\.anza\.xyz\/v4\.4\.1\/install/);
+  put(solana, "4.4.1");
+  renameSync(pinned, `${pinned}.away`);
+  assert.match(stops("3"), /anchor switched the Solana CLI from 4\.4\.1 to 2\.1\.0[^\n]*v4\.4\.1\/install/);
+  renameSync(`${pinned}.away`, pinned);
+  put(solana, "4.4.1");
   twice("3");
+  assert.equal(read(solana), "4.4.1", "the pinned anchor is run, not the proxy");
   assert.deepEqual(snapshot(join(DEVNET, "old-proving-files/zk-build")), before);
   assert.equal(git(REPO, "log", "-2", "--format=%s"), "devnet: new private program id\nrelease-1");
   assert.ok(read(join(REPO, "programs/ringside_zk_perps/src/lib.rs")).includes(`declare_id!("${id}");`));
@@ -425,6 +472,17 @@ test("the founder steps run as written, twice each, and after stopping halfway",
   assert.match(box("caddy"), /^running deployed/);
   twice("12");
   passes("14");
+
+  // ---- 14b: the wait is skipped only with every account Done and new opens blocked; nothing is marked on the droplet
+  assert.match(stops("14b"), /do not skip the wait/);
+  put(join(STATE, "drained"), "1");
+  const atWait = droplet();
+  assert.match(twice("14b"), /NOBODY HAS A POSITION TO MOVE/);
+  rmSync(join(STATE, "blocked"));
+  assert.match(stops("14b"), /NOT blocked[\s\S]*do not skip the wait/);
+  put(join(STATE, "blocked"), "1");
+  assert.deepEqual(droplet(), atWait);
+  rmSync(join(STATE, "drained"));
 
   // ---- 15: gate, deploy, and a second paste that stops
   stops("15", { fail: "program deploy" });

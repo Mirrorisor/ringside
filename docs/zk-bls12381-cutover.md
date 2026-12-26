@@ -146,7 +146,7 @@ A later release that changes the keys makes them, gives them their version (`nod
 `node scripts/export-vk.mjs` and `npm run fixtures`), then regenerates and commits the IDL, which names both:
 
 ```bash
-anchor idl build -p ringside_zk_perps -o target/idl/ringside_zk_perps.json -- --features devnet
+( . scripts/sbf-common.sh && sbf_anchor idl build -p ringside_zk_perps -o target/idl/ringside_zk_perps.json -- --features devnet )
 git add target/idl/ringside_zk_perps.json && git commit
 ```
 
@@ -320,6 +320,8 @@ position of the old one cannot be made public or shared, and the public feed lea
    given. `zk/spec/test-params.json`, `tests/fixtures/zk` and `[programs.localnet]` are for tests only: leave them.
 6. Build and test as in path A step 4 (`test:zk-int` runs at the new `$ID`, before anything is deployed). Then check the build and the
    keys, and deploy for the first time only on READY (the `&&` stops the deploy otherwise).
+   Launch curves of the old size do not hold up a first deploy: `zk-curve-size-check.mjs --zk-program "$ID"` confirms that nothing
+   is deployed there and says why no curve can be read.
 
    The deploy writes the program into a buffer account first. Name that account's key file, so that a deploy that stops halfway
    can be run again as it is, and so that the CLI does not print a seed phrase for a buffer key of its own:
@@ -369,7 +371,10 @@ named by path. A line that refuses or fails ends with a `STOP:` message saying w
 Docker and the Solana tools; the **[droplet]** Docker and Caddy lines have never been run on the real thing.
 
 **Before you start.** Laptop: the release on `main` must hold these steps and `client/scripts/zk-restart-markets.mjs`; Agave 4.3.0 or
-later (`solana`, `solana-test-validator`, `spl-token`), `cargo-build-sbf` with `--arch`, `anchor` 0.31.1, node 22, `ssh` to the droplet;
+later (`solana`, `solana-test-validator`, `spl-token`), `cargo-build-sbf` with `--arch`, `anchor` 0.31.1, node 22, `ssh` to the droplet.
+With `avm`, do not type `anchor` yourself: avm's `anchor` also switches the Solana version (0.31.1 to 2.1.0). These steps run
+`~/.avm/bin/anchor-0.31.1` directly. If a line stops because the Solana version is wrong, it prints the command that puts 4.4.1 back.
+Laptop files:
 in `~/zk-devnet/` the files `deploy-wallet.json`, `authority.json` and the folder `circuit-freeze-v1` (the kept proving files). Droplet:
 `/opt/ringside/backup-age.pub` exists (the backup in step 8 refuses without it) and `age` is installed.
 
@@ -389,14 +394,16 @@ mkdir -p ~/zk-devnet && { [ -f ~/zk-devnet/new-program.json ] || solana-keygen n
 #### Read-only and local (safe to stop after any of these)
 
 **1. [laptop]** get the release, check the launch curves and then the real old program on devnet (read only). About 3 minutes. A
-`READY:` line for the curves (**if it says `NOT READY` there, stop and ask**: it needs another upgrade, with its own SOL). Then
-`N market(s). ZkAccounts by status: ...`, which markets take new opens, and, while any account is not `Done`,
-`NOT READY: ... still need a proof`. That last line and a failing exit are expected here. Stop if it prints `cannot be decoded`,
+`READY:` line for the curves (**if it says `NOT READY` there, stop and ask**). While nothing is deployed at the new address, curves
+of the old size pass, and the line says why: the program reads a curve only for a market priced from a perps market, and it cannot
+create one. Then `N market(s). ZkAccounts by status: ...` and which markets take new opens. While any account is not `Done` it ends
+with `NOT READY: ... still need a proof` and a failing exit, which is expected here; with every account `Done` it ends `READY:`.
+Stop if it prints `cannot be decoded`,
 `no program`, or a count error. After step 3, use step 20 to look at the old program. If you do run step 1 again and `main` has moved,
 run steps 3 to 7 again.
 
 ```bash
-. ~/zk-devnet/cutover.env && { cd $REPO && git fetch origin && { { [ "$(git log -1 --format=%s)" = "devnet: new private program id" ] && [ "$(git rev-parse HEAD~1)" = "$(git rev-parse origin/main)" ]; } || git checkout -B zk-restart origin/main; } && echo "export REL=$(git rev-parse origin/main)" >> ~/zk-devnet/cutover.env && git show origin/zk-devnet-deploy-v6:target/idl/ringside_zk_perps.json > ~/zk-devnet/live-idl.json && cd client && npm ci && npm run build && node scripts/zk-curve-size-check.mjs --rpc $RPC || { echo "STOP: step 1 did not finish. Do what the message above says; if there is none, paste the line again, and if it stops again, ask."; false; }; } && { node scripts/zk-cutover-check.mjs --rpc $RPC --program $OLD --skip-local --idl ~/zk-devnet/live-idl.json || { echo "Read the lines above: still need a proof is expected, go on to step 2. STOP and ask if they say cannot be decoded, no program, or a count is wrong."; false; }; }
+. ~/zk-devnet/cutover.env && { cd $REPO && git fetch origin && { { [ "$(git log -1 --format=%s)" = "devnet: new private program id" ] && [ "$(git rev-parse HEAD~1)" = "$(git rev-parse origin/main)" ]; } || git checkout -B zk-restart origin/main; } && echo "export REL=$(git rev-parse origin/main)" >> ~/zk-devnet/cutover.env && git show origin/zk-devnet-deploy-v6:target/idl/ringside_zk_perps.json > ~/zk-devnet/live-idl.json && cd client && npm ci && npm run build && node scripts/zk-curve-size-check.mjs --rpc $RPC --zk-program $ID || { echo "STOP: step 1 did not finish. Do what the message above says; if there is none, paste the line again, and if it stops again, ask."; false; }; } && { node scripts/zk-cutover-check.mjs --rpc $RPC --program $OLD --skip-local --idl ~/zk-devnet/live-idl.json || { echo "Read the lines above: still need a proof is expected, go on to step 2. STOP and ask if they say cannot be decoded, no program, or a count is wrong."; false; }; }
 ```
 
 **2. [laptop]** save the old markets and their parameters (read only; it must be done before step 9). 1 minute. One `market ...` line
@@ -435,7 +442,7 @@ in step 0's line, then run steps 0 to 5 again.
 `solana airdrop 2 ~/zk-devnet/deploy-wallet.json --url devnet` (rate limited) or a devnet faucet.
 
 ```bash
-. ~/zk-devnet/cutover.env && cd $REPO && node client/scripts/zk-cutover-check.mjs --rpc $RPC --program $ID --so target/deploy/ringside_zk_perps.so --first-deploy && node client/scripts/zk-curve-size-check.mjs --rpc $RPC && solana rent 928469 --url devnet && solana balance -k ~/zk-devnet/deploy-wallet.json --url devnet && solana balance -k ~/zk-devnet/authority.json --url devnet || { echo "STOP: step 6 did not finish. Do what the message above says; if there is none, paste the line again, and if it stops again, ask."; false; }
+. ~/zk-devnet/cutover.env && cd $REPO && node client/scripts/zk-cutover-check.mjs --rpc $RPC --program $ID --so target/deploy/ringside_zk_perps.so --first-deploy && node client/scripts/zk-curve-size-check.mjs --rpc $RPC --zk-program $ID && solana rent 928469 --url devnet && solana balance -k ~/zk-devnet/deploy-wallet.json --url devnet && solana balance -k ~/zk-devnet/authority.json --url devnet || { echo "STOP: step 6 did not finish. Do what the message above says; if there is none, paste the line again, and if it stops again, ask."; false; }
 ```
 
 **7. [laptop]** copy the settings to the droplet (no key in them). Instant.
@@ -521,9 +528,19 @@ Rollback of step 14 (refused after step 17; to go forward again, run steps 12 an
 . /opt/ringside/cutover.env && cd /opt/ringside/ringside/deploy && { grep -qx "ZK_PROGRAM_ID=$OLD" zk.env || { echo "STOP: the switch has been made. Use the rollback of steps 17 and 18."; false; }; } && docker tag ringside-web:pre-restart ringside-web:local && docker compose up -d --no-build --no-deps caddy || { echo "STOP: the rollback of step 14 did not finish. Do what the message above says; if there is none, paste the line again, and if it stops again, ask."; false; }
 ```
 
-**14b.** Tell testers, **and wait at least a day before step 17** (steps 15 and 16 can be done while you wait): *positions opened before
-the restart will be at `https://app.ringsideperps.com/private-old/` (same wallet, same sign-in). Use that page from now on, and reload
-any tab that still has the old `/private` open: after the switch such a tab would fetch the new proving files and its proofs would fail.*
+**14b. [laptop]** tell testers, **and wait at least a day before step 17** (steps 15 and 16 can be done while you wait): *positions
+opened before the restart will be at `https://app.ringsideperps.com/private-old/` (same wallet, same sign-in). Use that page from now on,
+and reload any tab that still has the old `/private` open: after the switch such a tab would fetch the new proving files and its proofs
+would fail. A finished position can still hold its small SOL rent deposit: where that page shows "Done: reclaim rent", that takes it back.*
+
+The day's wait is for owners of live positions. The line below reads the old program (read only, and it leaves no mark on the droplet:
+step 21 still needs step 20). If it ends `NOBODY HAS A POSITION TO MOVE`, which it does only after step 9 has blocked new opens and with
+every account `Done`, the wait can be skipped; still send the message. A `Done` account is owed no test USDC by the old program. Only the
+rent deposit can be left in it, and after step 21 has moved the old page away there is no button for it.
+
+```bash
+. ~/zk-devnet/cutover.env && cd $REPO/client && { seen=$(node scripts/zk-cutover-check.mjs --rpc $RPC --program $OLD --skip-local --idl ~/zk-devnet/live-idl.json); rc=$?; echo "$seen"; [ $rc = 0 ] && [[ $seen == *"New opens are blocked on every market."* ]]; } && echo "NOBODY HAS A POSITION TO MOVE: the wait can be skipped. Still send the message." || { echo "STOP: the check did not finish with every account Done and new opens blocked, so do not skip the wait: send the message and wait at least a day before step 17."; false; }
+```
 
 **15. ⚠ [laptop]** deploy the new program. It runs the first-deploy gate first. Spends the SOL above. Time on devnet not measured; allow
 10 minutes. Ends with `Program Id:` and your address, and `Data Length: 928424`. If it stops halfway, run the same line again. Once the
@@ -531,7 +548,7 @@ deploy has finished, the line stops with `is already on this cluster`: go on to 
 after it: nothing uses the program yet.
 
 ```bash
-. ~/zk-devnet/cutover.env && cd $REPO && { [ "$(solana address -k ~/zk-devnet/new-program.json)" = "$ID" ] || { echo "STOP: new-program.json is not the key of the address in cutover.env. Run steps 0 to 5 again."; false; }; } && node client/scripts/zk-cutover-check.mjs --rpc $RPC --program $ID --so target/deploy/ringside_zk_perps.so --first-deploy && { [ -f ~/zk-devnet/buffer.json ] || solana-keygen new --no-bip39-passphrase --silent -o ~/zk-devnet/buffer.json; } && solana program deploy target/deploy/ringside_zk_perps.so --program-id ~/zk-devnet/new-program.json --buffer ~/zk-devnet/buffer.json --keypair ~/zk-devnet/deploy-wallet.json --url devnet && solana program show $ID --keypair ~/zk-devnet/deploy-wallet.json --url devnet || { echo "STOP: step 15 did not finish. Do what the message above says; if there is none, paste the line again, and if it stops again, ask."; false; }
+. ~/zk-devnet/cutover.env && cd $REPO && { [ "$(solana address -k ~/zk-devnet/new-program.json)" = "$ID" ] || { echo "STOP: new-program.json is not the key of the address in cutover.env. Run steps 0 to 5 again."; false; }; } && node client/scripts/zk-cutover-check.mjs --rpc $RPC --program $ID --so target/deploy/ringside_zk_perps.so --first-deploy && node client/scripts/zk-curve-size-check.mjs --rpc $RPC --zk-program $ID && { [ -f ~/zk-devnet/buffer.json ] || solana-keygen new --no-bip39-passphrase --silent -o ~/zk-devnet/buffer.json; } && solana program deploy target/deploy/ringside_zk_perps.so --program-id ~/zk-devnet/new-program.json --buffer ~/zk-devnet/buffer.json --keypair ~/zk-devnet/deploy-wallet.json --url devnet && solana program show $ID --keypair ~/zk-devnet/deploy-wallet.json --url devnet || { echo "STOP: step 15 did not finish. Do what the message above says; if there is none, paste the line again, and if it stops again, ask."; false; }
 ```
 
 **16. ⚠ [laptop]** mint the LP seed (test USDC, once), then create the same markets with the same parameters and put their list on the

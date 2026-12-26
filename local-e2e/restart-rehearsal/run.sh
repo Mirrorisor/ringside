@@ -93,11 +93,14 @@ for d in old/client new/client new/zk; do # reinstalled when a later run brings 
 done
 mkdir -p "$WORK/old/zk/build" && cp -R "$OLD_KEYS"/*_js "$OLD_KEYS"/*_final.zkey "$WORK/old/zk/build/"
 
+# avm's pinned binary when there is one: its `anchor` proxy also switches the Solana release (scripts/sbf-common.sh).
+ANCHOR=$(. "$REPO/scripts/sbf-common.sh" && sbf_anchor_bin)
+
 say "old program"
 if [ -z "${OLD_SO:-}" ]; then
   # The deployed branch pins anchor 0.31.3; this builds with the installed anchor instead.
-  sed -i "s/anchor_version = \"0.31.3\"/anchor_version = \"$(anchor --version | awk '{print $2}')\"/" "$WORK/old/Anchor.toml"
-  (cd "$WORK/old" && CARGO_TARGET_DIR="$WORK/old-target" flock "$CARGO_LOCK" anchor build --no-idl -p ringside_zk_perps -- --features devnet --arch v3 --tools-version v1.57) >"$L/old-build.log" 2>&1
+  sed -i "s/anchor_version = \"0.31.3\"/anchor_version = \"$("$ANCHOR" --version | awk '{print $2}')\"/" "$WORK/old/Anchor.toml"
+  (cd "$WORK/old" && CARGO_TARGET_DIR="$WORK/old-target" flock "$CARGO_LOCK" "$ANCHOR" build --no-idl -p ringside_zk_perps -- --features devnet --arch v3 --tools-version v1.57) >"$L/old-build.log" 2>&1
   cp "$WORK/old-target/deploy/ringside_zk_perps.so" "$WORK/old.so"
   rm -rf "${WORK:?}/old-target"
   OLD_SO=$WORK/old.so
@@ -134,7 +137,7 @@ sbf_zk() { # <tree> <log> : builds the zk program of <tree> into <tree>/target/d
     mkdir -p target/deploy && cp "$out/ringside_zk_perps.so" target/deploy/' >"$2" 2>&1
 }
 idl_zk() { # <tree> <out.json> <log> : anchor 0.31.1 wants nightly for the IDL; RUSTC_BOOTSTRAP lets an installed stable one do it.
-  (cd "$1" && flock "$CARGO_LOCK" bash -c 'find programs -name "*.rs" -exec touch {} + && RUSTC_BOOTSTRAP=1 RUSTUP_TOOLCHAIN='"${IDL_TOOLCHAIN:-stable}"' anchor idl build -p ringside_zk_perps -o "'"$2"'" -- --features devnet') >"$3" 2>&1
+  (cd "$1" && flock "$CARGO_LOCK" bash -c 'find programs -name "*.rs" -exec touch {} + && RUSTC_BOOTSTRAP=1 RUSTUP_TOOLCHAIN='"${IDL_TOOLCHAIN:-stable}"' "'"$ANCHOR"'" idl build -p ringside_zk_perps -o "'"$2"'" -- --features devnet') >"$3" 2>&1
 }
 if [ -z "${NEW_SO:-}" ]; then
   sbf_zk "$N" "$L/new-build.log" || die "the build failed, see $L/new-build.log"
