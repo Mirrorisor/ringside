@@ -130,7 +130,7 @@ carries them (`vkeyHash` in `zk/scripts/vk-common.mjs`), not of the JSON file.
 cd zk && node scripts/new-proof-version.mjs "ceremony round <N> keys"
 git add spec/proof-versions.json && git commit      # with the manifest and vkeys, if they are not committed yet
 node scripts/export-vk.mjs --ceremony <folder with the phase 1 file and the final zkeys>
-cd .. && anchor idl build -p ringside_zk_perps -o target/idl/ringside_zk_perps.json -- --features devnet   # regenerate the IDL
+cd .. && ( . scripts/sbf-common.sh && sbf_anchor idl build -p ringside_zk_perps -o target/idl/ringside_zk_perps.json -- --features devnet )   # regenerate the IDL
 git add target/idl/ringside_zk_perps.json && git commit                # with vk.rs
 ```
 

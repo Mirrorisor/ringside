@@ -115,7 +115,7 @@ test("vaults id: declare_id! is the source; check finds any other copy and sync 
 test("vaults id: devnet.sh syncs and checks it after anchor keys sync and before building", () => {
   const sh = readFileSync(join(repo, "scripts/devnet.sh"), "utf8");
   const at = (s) => { const i = sh.indexOf(s); assert.ok(i >= 0, s); return i; };
-  assert.ok(at("\nanchor keys sync") < at("vaults-id.mjs sync"));
+  assert.ok(at("\nsbf_anchor keys sync") < at("vaults-id.mjs sync"));
   assert.ok(at("vaults-id.mjs sync") < at("vaults-id.mjs check"));
   assert.ok(at("vaults-id.mjs check") < at("\nsbf_build"));
   assert.ok(Number(/^NEED_SOL=(\d+)/m.exec(sh)[1]) >= 9, "raised for the added program");

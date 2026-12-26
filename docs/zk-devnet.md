@@ -76,7 +76,7 @@ cd <repo>
 ( . scripts/sbf-common.sh && require_sbf_toolchain && sbf_build -p ringside_zk_perps -- --features devnet && require_sbpfv3 target/deploy/ringside_zk_perps.so )
 ```
 
-Do not use a plain `anchor build` here: it produces an SBPFv0 binary, which devnet refuses to deploy or upgrade (SIMD-0500). `sbf_build` (from `scripts/sbf-common.sh`) is `anchor build --no-idl` with `--arch v3 --tools-version v1.57` passed to `cargo build-sbf`, and `require_sbpfv3` stops unless the ELF reports SBPFv3 (`e_flags` 3). Run it in the parentheses (a subshell) so a failed check does not close your terminal. It needs a Solana CLI whose `cargo-build-sbf` has `--arch` (Agave 2.3.13 or later); the check says so if it does not.
+Do not use a plain `anchor build` here: it produces an SBPFv0 binary, which devnet refuses to deploy or upgrade (SIMD-0500). `sbf_build` (from `scripts/sbf-common.sh`) is `anchor build --no-idl` with `--arch v3 --tools-version v1.57` passed to `cargo build-sbf`, and `require_sbpfv3` stops unless the ELF reports SBPFv3 (`e_flags` 3). Run it in the parentheses (a subshell) so a failed check does not close your terminal. It needs Solana CLI 4.3.0 or later; `require_sbf_toolchain` stops if it is older, and prints how to install it. With `avm`, do not run `anchor` yourself: avm's `anchor` also switches the Solana version on every call. `sbf_build` runs the version `Anchor.toml` pins straight from `~/.avm/bin`, and fails if the Solana version changed during the build.
 
 Only a `--features devnet` build can use the Authority price source (`set_mark`); a mainnet build refuses it in `validate_params`.
 
@@ -114,7 +114,7 @@ solana program show "$ID" --url devnet
 bash scripts/zk-upgrade.sh --program "$ID" --keypair ~/zk-devnet/deploy-wallet.json
 ```
 
-**Resize the launch curves first.** A zk build from this tree reads a launch curve at its current size only, so it must not be deployed while any curve is still the old size. `bash scripts/upgrade.sh` upgrades the launch program and resizes them; `zk-upgrade.sh` and `devnet.sh` check this and refuse to deploy otherwise (`client/scripts/zk-curve-size-check.mjs`).
+**Launch curves.** A zk build from this tree reads a launch curve at its current size only, and only for a market priced from a perps market (`PerpsMarket`), which it cannot create. So a first deploy needs no resized curves. An upgrade does, unless every `ZkMarket` of the deployed program was read and none uses that source (`client/scripts/zk-curve-size-check.mjs --zk-program <id>`, which `zk-upgrade.sh` runs; a program with no market, or one it cannot read, is refused). `devnet.sh` always asks for current curves, because its `anchor deploy` upgrades the launch program too. `bash scripts/upgrade.sh` upgrades the launch program and resizes them.
 
 ### 5. Devnet USDC-like mint
 

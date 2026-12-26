@@ -13,6 +13,8 @@ env:
   AGAVE_VERSION: v2.3.13
   ANCHOR_VERSION: 0.31.1
   SBF_TOOLS_VERSION: v1.57
+  # scripts/sbf-common.sh asks for Solana 4.3.0 or later; CI's builds use AGAVE_VERSION above (the zk-compute validator is 4.3.0).
+  SBF_MIN_SOLANA: 2.3.13
   # CR-06: SHA-256 of the release downloads below, computed from the exact release files and, where GitHub
   # publishes an asset digest (Agave), matched against it.
   AGAVE_SHA256: c43539ebdf6942472e8b87635d6ea55f428a51e3d0219f7b6f720fc6b19fade0

@@ -12,7 +12,7 @@
 #
 # Usage: scripts/check-zk-compute.sh [out.json]
 #   VALIDATOR_BIN  directory holding a solana-test-validator with SIMD-0388 (default: the first one on PATH)
-#   Needs on PATH: cargo-build-sbf with --arch (Agave 2.3.13 or later), solana-keygen, anchor 0.31.1, node 22, npm.
+#   Needs on PATH: solana and cargo-build-sbf 4.3.0 or later (CI lowers this with SBF_MIN_SOLANA), solana-keygen, anchor 0.31.1, node 22, npm.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$(realpath -m "${1:-$root/zk-compute-check.json}")"

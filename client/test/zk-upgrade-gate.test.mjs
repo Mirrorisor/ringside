@@ -428,7 +428,7 @@ test("devnet.sh: anchor deploy (which upgrades a deployed ZK program) runs only 
     const box = sandbox({ nodeExit });
     mkdirSync(join(box.dir, ".cargo")); writeFileSync(join(box.dir, ".cargo/env"), "");
     mkdirSync(join(box.dir, ".config/solana"), { recursive: true }); writeFileSync(join(box.dir, ".config/solana/id.json"), "[]");
-    stub(box.bin, "solana", `case "$1" in balance) echo 9000000000;; address) echo ${PROGRAM.toBase58()};; esac`);
+    stub(box.bin, "solana", `case "$1" in --version) echo "solana-cli 4.4.1";; balance) echo 9000000000;; address) echo ${PROGRAM.toBase58()};; esac`);
     stub(box.bin, "solana-keygen", `echo ${PROGRAM.toBase58()}`);
     stub(box.bin, "anchor", `case "$1" in --version) echo "anchor-cli 0.31.1";; deploy) echo "anchor $*" >> ${box.log};; esac`);
     stub(box.bin, "cargo-build-sbf", `echo "--arch"`);
