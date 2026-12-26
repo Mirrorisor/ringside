@@ -96,7 +96,7 @@ pub mod ringside_vaults {
         v.open_positions = 0;
         v.hwm_per_share_q64 = price_per_share_q64(shares, stake);
         v.day = now.div_euclid(86_400);
-        v.day_start_floor = stake;
+        v.day_start_price_q64 = v.hwm_per_share_q64;
         v.day_reopens = 0;
         v.epoch = 0;
         v.epoch_start_ts = now;
@@ -171,6 +171,7 @@ pub mod ringside_vaults {
         d.shares = d.shares.checked_add(shares).ok_or(VaultError::MathOverflow)?;
         if empty {
             v.hwm_per_share_q64 = price;
+            v.day_start_price_q64 = price;
         }
         emit!(Deposited { vault: v.key(), wallet, amount, shares });
         Ok(())
@@ -259,7 +260,11 @@ pub struct InitializeConfig<'info> {
     #[account(init, payer = authority, space = 8 + Config::INIT_SPACE, seeds = [CONFIG_SEED], bump)]
     pub config: Account<'info, Config>,
     /// Every vault's money. Six decimals, as the micro-USDC constants assume; Token-2022 mints fail the account type.
-    #[account(constraint = usdc_mint.decimals == USDC_DECIMALS @ VaultError::WrongMint)]
+    /// No freeze authority, which could stop withdrawals; a mint without one can never gain one.
+    #[account(
+        constraint = usdc_mint.decimals == USDC_DECIMALS @ VaultError::WrongMint,
+        constraint = usdc_mint.freeze_authority.is_none() @ VaultError::FreezableMint
+    )]
     pub usdc_mint: Account<'info, Mint>,
     /// This program's ProgramData account, which names the upgrade authority. Only that authority may initialize:
     /// whoever calls first names the mint and becomes the authority.
@@ -371,7 +376,7 @@ pub struct Withdraw<'info> {
     )]
     pub depositor: Account<'info, Depositor>,
     #[account(
-        mut, token::mint = vault.usdc_mint,
+        mut, token::mint = vault.usdc_mint, token::authority = wallet,
         constraint = wallet_usdc.key() != vault_usdc.key() @ VaultError::PayoutToVault
     )]
     pub wallet_usdc: Account<'info, TokenAccount>,

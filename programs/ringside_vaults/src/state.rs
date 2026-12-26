@@ -95,6 +95,8 @@ impl Mandate {
             && self.max_hold_secs >= 0
             && self.min_hold_secs >= 0
             && (self.max_hold_secs == 0 || self.min_hold_secs < self.max_hold_secs)
+            // With or without a maximum, every position can close within one trading period.
+            && self.min_hold_secs < self.epoch_secs
             && self.max_market_share_bps >= 1
             && self.max_market_share_bps as u64 <= BPS
             && (MIN_EPOCH_SECS..=MAX_EPOCH_SECS).contains(&self.epoch_secs)
@@ -201,8 +203,11 @@ pub struct Vault {
     pub open_positions: u16,
     /// High-water mark of the share price, Q64 micro-USDC per share (drawdown budget).
     pub hwm_per_share_q64: u128,
+    /// UTC day number of `day_start_price_q64`.
     pub day: i64,
-    pub day_start_floor: u64,
+    /// Share price at the first action of the day (daily loss limit), Q64 like the high-water mark. Per share, so
+    /// deposits and withdrawals during the day do not move the limit.
+    pub day_start_price_q64: u128,
     pub day_reopens: u16,
     pub epoch: u32,
     pub epoch_start_ts: i64,
@@ -216,7 +221,7 @@ pub struct Vault {
     /// Set by the manager: no deposit from anyone else. Withdrawals keep working.
     pub deposits_closed: bool,
     /// Zeroed; room for later fields without a resize.
-    pub _reserved: [u8; 127],
+    pub _reserved: [u8; 119],
 }
 
 impl Vault {
@@ -288,6 +293,8 @@ pub enum VaultError {
     DepositsClosed,
     #[msg("the vault's own account cannot receive a withdrawal")]
     PayoutToVault,
+    #[msg("the mint has a freeze authority")]
+    FreezableMint,
 }
 
 /// Shares minted for `amount` micro-USDC when the vault holds `assets` and `total_shares` (rounds down: the
@@ -402,6 +409,15 @@ mod tests {
         assert!(!b.validate(), "daily loss above the drawdown budget");
         let mut b = m;
         b.min_hold_secs = b.max_hold_secs;
+        assert!(!b.validate());
+        // The minimum holding time stays below the trading period, with a maximum or without one.
+        let mut b = m;
+        b.max_hold_secs = 0;
+        b.min_hold_secs = b.epoch_secs - 1;
+        assert!(b.validate());
+        b.min_hold_secs = b.epoch_secs;
+        assert!(!b.validate(), "minimum hold of a whole period");
+        b.min_hold_secs = i64::MAX;
         assert!(!b.validate());
         let mut b = m;
         b.epoch_secs = 60;

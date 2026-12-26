@@ -454,7 +454,8 @@
         {
           "name": "usdc_mint",
           "docs": [
-            "Every vault's money. Six decimals, as the micro-USDC constants assume; Token-2022 mints fail the account type."
+            "Every vault's money. Six decimals, as the micro-USDC constants assume; Token-2022 mints fail the account type.",
+            "No freeze authority, which could stop withdrawals; a mint without one can never gain one."
           ]
         },
         {
@@ -1303,6 +1304,11 @@
       "code": 6020,
       "name": "PayoutToVault",
       "msg": "the vault's own account cannot receive a withdrawal"
+    },
+    {
+      "code": 6021,
+      "name": "FreezableMint",
+      "msg": "the mint has a freeze authority"
     }
   ],
   "types": [
@@ -1719,11 +1725,18 @@
           },
           {
             "name": "day",
+            "docs": [
+              "UTC day number of `day_start_price_q64`."
+            ],
             "type": "i64"
           },
           {
-            "name": "day_start_floor",
-            "type": "u64"
+            "name": "day_start_price_q64",
+            "docs": [
+              "Share price at the first action of the day (daily loss limit), Q64 like the high-water mark. Per share, so",
+              "deposits and withdrawals during the day do not move the limit."
+            ],
+            "type": "u128"
           },
           {
             "name": "day_reopens",
@@ -1783,7 +1796,7 @@
             "type": {
               "array": [
                 "u8",
-                127
+                119
               ]
             }
           }

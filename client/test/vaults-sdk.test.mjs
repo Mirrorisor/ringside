@@ -62,7 +62,8 @@ test("vaults sdk: mandate and fee checks match the program", () => {
   assert.match(mandateProblem(mandate({ maxDrawdownBps: 99 })), /drawdown/);
   assert.match(mandateProblem(mandate({ dailyLossBps: 2_001 })), /daily/);
   assert.match(mandateProblem(mandate({ minHoldSecs: 7n * 86_400n })), /holding/);
-  assert.equal(mandateProblem(mandate({ maxHoldSecs: 0n, minHoldSecs: 10n ** 6n })), undefined, "max hold off");
+  assert.equal(mandateProblem(mandate({ maxHoldSecs: 0n, minHoldSecs: 7n * 86_400n - 1n })), undefined, "max hold off");
+  assert.match(mandateProblem(mandate({ maxHoldSecs: 0n, minHoldSecs: 7n * 86_400n })), /holding/, "a whole trading period");
   assert.match(mandateProblem(mandate({ epochSecs: 3_599n })), /epoch/);
   assert.throws(() => lowerFeesIx({ manager: MANAGER, vault: key(9), next: { mgmtFeeBpsPerYear: 201, perfFeeBps: 0 } }), /management/);
 });
@@ -92,11 +93,11 @@ test("vaults sdk: share maths rounds as the program does", () => {
 test("vaults sdk: vault and depositor accounts decode, and other data is refused", () => {
   const v = {
     manager: MANAGER, vaultId: 7n, usdcMint: MINT, usdc: USDC, mandate: mandate(), fees, totalShares: 123n, managerShares: 45n, openPositions: 2,
-    hwmPerShareQ64: (3n << 64n) + 5n, day: 20_000n, dayStartFloor: 99n, dayReopens: 1, epoch: 4, epochStartTs: 1_800_000_000n, status: "Settling",
+    hwmPerShareQ64: (3n << 64n) + 5n, day: 20_000n, dayStartPriceQ64: (2n << 64n) + 9n, dayReopens: 1, epoch: 4, epochStartTs: 1_800_000_000n, status: "Settling",
     createdTs: 1_700_000_000n, bump: 255, authorityBump: 254, usdcBump: 253, version: 1, depositsClosed: true,
   };
   const data = encodeVault(v);
-  assert.equal(data.length, 8 + 488 + 1 + 1 + 127, "8 + Vault::INIT_SPACE");
+  assert.equal(data.length, 8 + 496 + 1 + 1 + 119, "8 + Vault::INIT_SPACE");
   assert.deepEqual(decodeVault(data), v);
   assert.throws(() => decodeVault(data.subarray(1)), /not a Vault/);
   const dep = Buffer.concat([discriminator("account", "Depositor"), key(9).toBuffer(), WALLET.toBuffer(), Buffer.alloc(8 + 16 + 8 + 8 + 1), Buffer.from([1]), Buffer.alloc(32)]);
@@ -202,7 +203,7 @@ test("vaults sdk: depositFromChain quotes from a fresh read of the vault and its
   const vault = vaultAddress(MANAGER, 7n);
   const state = {
     manager: MANAGER, vaultId: 7n, usdcMint: MINT, usdc: vaultUsdc(vault), mandate: mandate(), fees, totalShares: 100_000_000_000n, managerShares: MIN_MANAGER_SHARES, openPositions: 0,
-    hwmPerShareQ64: 0n, day: 0n, dayStartFloor: 0n, dayReopens: 0, epoch: 0, epochStartTs: 0n, status: "Active", createdTs: 0n, bump: 255, authorityBump: 255, usdcBump: 255, version: 1, depositsClosed: false,
+    hwmPerShareQ64: 0n, day: 0n, dayStartPriceQ64: 0n, dayReopens: 0, epoch: 0, epochStartTs: 0n, status: "Active", createdTs: 0n, bump: 255, authorityBump: 255, usdcBump: 255, version: 1, depositsClosed: false,
   };
   const token = Buffer.alloc(165); token.writeBigUInt64LE(200_000_000n, 64);
   const asked = [];

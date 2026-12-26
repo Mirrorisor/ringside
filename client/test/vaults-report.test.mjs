@@ -18,7 +18,7 @@ const mandate = { markets: [M1], maxTierIndex: 1, maxPositions: 4, maxPositionsP
   maxDrawdownBps: 2_000, dailyLossBps: 0, maxDailyReopens: 65535, maxHoldSecs: 7n * 86_400n, minHoldSecs: 0n, maxMarketShareBps: 1_000, epochSecs: 7n * 86_400n };
 const vault = (over = {}) => ({
   manager: MANAGER, vaultId: 7n, usdcMint: MINT, usdc: vaultUsdc(VAULT), mandate, fees: { mgmtFeeBpsPerYear: 100, perfFeeBps: 1_000 }, totalShares: 200_000_000_000n,
-  managerShares: 100_000_000_000n, openPositions: 0, hwmPerShareQ64: 0n, day: 0n, dayStartFloor: 0n, dayReopens: 0, epoch: 1, epochStartTs: 0n, status: "Active",
+  managerShares: 100_000_000_000n, openPositions: 0, hwmPerShareQ64: 0n, day: 0n, dayStartPriceQ64: 0n, dayReopens: 0, epoch: 1, epochStartTs: 0n, status: "Active",
   createdTs: 0n, bump: 255, authorityBump: 255, usdcBump: 255, version: 1, depositsClosed: false, ...over,
 });
 function tokenAccount(mint, owner, amount, over = {}) {
