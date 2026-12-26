@@ -1,6 +1,6 @@
 // Read-only preflight for upgrading a deployed ZK perps program (docs/zk-bls12381-cutover.md). The deploy scripts run it as their gate
 // (scripts/zk-gate.sh), and stop on a non-zero exit.
-//   node scripts/zk-cutover-check.mjs --rpc <url> --program <programId> [--so <path>] [--idl <path>] [--skip-local] [--strand-accounts] [--allow-new] [--no-markets-yet]
+//   node scripts/zk-cutover-check.mjs --rpc <url> --program <programId> [--so <path>] [--idl <path>] [--skip-local] [--strand-accounts] [--allow-new] [--first-deploy] [--no-markets-yet]
 // Checks, and exits 1 if any fails (also when the RPC cannot be read):
 //   on chain: the id is an upgradeable program (loader-owned program and program data accounts) holding a ZK perps build; it has at least one
 //             ZkMarket (the listed ones and those at the addresses of ids 1 to 64), and each market's liable_accounts equals the number of its
@@ -13,8 +13,10 @@
 // build, both carry the same proof marker (the proof version and key fingerprint, programs/ringside_zk_perps/src/proof.rs), which vk.rs and the
 // IDL name too, and every account has the length and the address the new build's IDL expects. The local key check is skipped when the keys match. Anything missing or unreadable requires the drain.
 // --strand-accounts overrides ONLY the accounts that are not Done, and prints how many would be stranded. Every other check still applies.
+// A build given with --so must hold the --program id, for a first deploy and for an upgrade.
 // --allow-new is for a first deploy (nothing to drain): no account at the id and none at its program data address. It still needs --so, a ZK perps
 // build holding every verifying key of vk.rs, and the local key check.
+// --first-deploy is --allow-new that refuses when anything is already at the id, so that a deploy line pasted again stops instead of upgrading.
 // --no-markets-yet passes a deployed program that has no market and no ZkAccount (deployed, not yet set up). It is refused if a market exists.
 // A pass always ends with a line starting READY or OVERRIDE; scripts/zk-gate.sh requires it.
 // It signs and sends nothing, takes no keypair, and prints only public account counts.
@@ -35,7 +37,7 @@ import { provingProblems, zkeyProblem } from "./zk-proving-check.mjs";
 const root = new URL("../../", import.meta.url);
 const p = (rel) => fileURLToPath(new URL(rel, root));
 
-const SWITCHES = ["skip-local", "strand-accounts", "allow-new", "no-markets-yet"];
+const SWITCHES = ["skip-local", "strand-accounts", "allow-new", "first-deploy", "no-markets-yet"];
 const VALUES = ["rpc", "program", "idl", "so"];
 const LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
 function parse(argv) {
@@ -101,7 +103,11 @@ async function accountsOf(conn, program, idl, name, at = []) {
   const size = program.coder.accounts.size(name);
   const misfits = [];
   const out = rows.map((r) => {
-    const a = program.coder.accounts.decode(name, r.account.data);
+    let a;
+    try { a = program.coder.accounts.decode(name, r.account.data); } catch (e) {
+      throw new Error(`${name} ${r.pubkey.toBase58()} (${r.account.data.length} bytes) cannot be decoded with this IDL, which expects ${size} (${e.message}). `
+        + "If the program is an older build (the previous pilot after a path B move), pass --idl <the deployed build's IDL> (docs/zk-bls12381-cutover.md, path A step 1).");
+    }
     if (r.account.data.length !== size) misfits.push(`${name} ${r.pubkey.toBase58()} is ${r.account.data.length} bytes, not ${size}`);
     else if (!derive(name, a, program.programId).equals(r.pubkey)) misfits.push(`${name} ${r.pubkey.toBase58()} is not at the address its fields derive`);
     return { key: r.pubkey, ...a };
@@ -192,6 +198,13 @@ function sameKeys(data, soPath, idl) {
 
 const redact = (e) => String(e?.message ?? e).replace(/api-key=[A-Za-z0-9-]+/g, "api-key=<redacted>");
 
+/** A program built for another id rejects every instruction sent to this one, so the id's 32 bytes must be in the build (declare_id). */
+function idProblems(soPath, programId) {
+  let elf;
+  try { elf = readFileSync(soPath); } catch (e) { return [`${soPath} cannot be read: ${redact(e)}`]; }
+  return elf.includes(programId.toBuffer()) ? [] : [`${soPath} does not hold the program id ${programId.toBase58()} (set declare_id! to it and build again)`];
+}
+
 /** Whether the build about to be deployed for the first time is a ZK perps build holding every verifying key of vk.rs. */
 function buildProblems(soPath) {
   if (!soPath) return ["a first deploy needs --so <the build to be deployed>"];
@@ -226,17 +239,25 @@ export async function local({ pageDirs = [p("client/app/public/zk"), p("client/d
 /** The whole check. Returns the exit code; only a bad command line throws. `local` is injectable for tests. */
 export async function run(argv, { local: localCheck = local, log = console.log } = {}) {
   const o = parse(argv);
-  if (!o.rpc || !o.program) throw new Error("usage: --rpc <url> --program <programId> [--so <path>] [--idl <path>] [--skip-local] [--strand-accounts] [--allow-new] [--no-markets-yet]");
+  if (!o.rpc || !o.program) throw new Error("usage: --rpc <url> --program <programId> [--so <path>] [--idl <path>] [--skip-local] [--strand-accounts] [--allow-new] [--first-deploy] [--no-markets-yet]");
   const programId = new PublicKey(o.program);
   let r, keys, localProblems;
   try {
+    if (o["first-deploy"]) {
+      if (await new Connection(o.rpc, "confirmed").getAccountInfo(programId)) {
+        log(`NOT READY: ${programId.toBase58()} is already on this cluster, so this is not a first deploy. If the deploy has finished, go on to the next step.`);
+        return 1;
+      }
+      o["allow-new"] = true;
+    }
     r = await onChain(o.rpc, programId, o.idl ?? p("target/idl/ringside_zk_perps.json"), o);
     if (r === null) {
       if (!o["allow-new"]) {
         log(`NOT READY: there is no program at ${programId.toBase58()} on this cluster (wrong --program or --rpc?)`);
         return 1;
       }
-      const problems = [...buildProblems(o.so), ...(o["skip-local"] ? [] : await localCheck())];
+      const build = buildProblems(o.so);
+      const problems = [...build, ...(build.length ? [] : idProblems(o.so, programId)), ...(o["skip-local"] ? [] : await localCheck())];
       for (const x of problems) log(`NOT READY: ${x}`);
       if (problems.length) return 1;
       log(`READY: ${programId.toBase58()} is not deployed on this cluster: a first deploy, nothing to drain. ${o.so} holds vk.rs's keys${o["skip-local"] ? " (local keys not checked)" : ", and the local keys, vkeys and vk.rs agree"}.`);
@@ -255,7 +276,7 @@ export async function run(argv, { local: localCheck = local, log = console.log }
   else if (drain) log(`Drain required: the keys are unchanged, but the account layout does not fit the new build (${r.misfits.length} account(s), e.g. ${r.misfits[0]}).`);
   else log(`KEYS UNCHANGED: every verifying key of all three circuits in vk.rs is in the deployed program and in ${o.so}, both carry the proof marker ${keys.proof}, and every account fits the new build's layout. No drain is needed.`);
   const override = drain && o["strand-accounts"] && r.blocking > 0;
-  const problems = [...r.unusable.map((x) => `${x}: the new build cannot use it, and a drain does not change that`), ...r.countProblems, ...r.reasons.filter((x) => !((!drain || override) && x === r.blockingReason)), ...localProblems];
+  const problems = [...r.unusable.map((x) => `${x}: the new build cannot use it, and a drain does not change that`), ...r.countProblems, ...(o.so ? idProblems(o.so, programId) : []), ...r.reasons.filter((x) => !((!drain || override) && x === r.blockingReason)), ...localProblems];
   for (const x of problems) log(`NOT READY: ${x}`);
   if (problems.length) return 1;
   const note = r.markets ? "" : " The program has no market yet.";

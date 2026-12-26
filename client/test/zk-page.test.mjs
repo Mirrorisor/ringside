@@ -11,7 +11,7 @@ import { readFileSync } from "node:fs";
 import {
   initialState, reduce, randomAccountId, sameSignature, openPreview, positionView, rangeBar, graceSecondsLeft, lateClaim, SLOT_SECS,
   selfFillDue, selfFillTargets, selfFillOffer, selfFillTooOld, PYTH_HISTORY_MAX_SECS, isLateOpen, claimRows, SELF_FILL_AFTER_SLOTS, STUCK_OPEN_SLOTS, SELF_FILL_FINAL_ERRORS,
-  programLayout, openRefusal,
+  programLayout, marketLayout, openRefusal,
 } from "../dist/zk/page/state.js";
 import { COPY, REQUIRED_STATEMENTS, statusLabel, graceText, shortAddr, fmtUsdc } from "../dist/zk/page/copy.js";
 
@@ -1238,6 +1238,25 @@ test("only a market extension that exists with another size is a mismatch; one t
   for (const data of [new Uint8Array(1680), new Uint8Array(1745)]) assert.equal(programLayout(data, 1744), "mismatch", String(data.length));
   // No account, or one that only holds lamports: nothing to judge.
   for (const data of [null, new Uint8Array(0)]) assert.equal(programLayout(data, 1744), "missing");
+});
+
+// The previous pilot's program has markets and no extension accounts at all, so the extension alone cannot show that the page is on it.
+test("a market that exists with another size is a mismatch, whatever the extension says", async () => {
+  const at = (n) => (n === null ? null : new Uint8Array(n));
+  assert.equal(marketLayout(at(393), 457, null, 1744), "mismatch");
+  assert.equal(marketLayout(at(393), 457, at(1744), 1744), "mismatch");
+  assert.equal(marketLayout(at(457), 457, at(1680), 1744), "mismatch");
+  assert.equal(marketLayout(at(457), 457, at(1744), 1744), "ok");
+  assert.equal(marketLayout(at(457), 457, null, 1744), "missing");
+  assert.equal(marketLayout(null, 457, null, 1744), "missing");
+  assert.equal(marketLayout(null, 457, at(1744), 1744), "ok");
+  const { BorshAccountsCoder } = (await import("@coral-xyz/anchor")).default;
+  const idl = JSON.parse(readFileSync(new URL("../../target/idl/ringside_zk_perps.json", import.meta.url), "utf8"));
+  assert.equal(new BorshAccountsCoder(idl).size("ZkMarket"), 457, "the size the program allocates");
+  const main = readFileSync(new URL("../app/private/main.ts", import.meta.url), "utf8");
+  const read = main.slice(main.indexOf("async function programConfirmed("), main.indexOf("async function layoutRefused("));
+  assert.match(read, /size\("zkMarket"\)/);
+  assert.match(read, /marketLayout\(/);
 });
 
 const openPosition = (account) => ({ chain: { account, accountId: "7", status: "open", createdSlot: "3" }, memo: null, marketId: 0 });

@@ -278,6 +278,13 @@ export const openOffered = (s: Pick<State, "markets" | "marketId">, social: bool
 export const programLayout = (data: Uint8Array | null, size: number): "ok" | "mismatch" | "missing" =>
   !data?.length ? "missing" : data.length === size ? "ok" : "mismatch";
 
+/**
+ * A market and its extension against the sizes the page's IDL gives them. Either one existing with another size is a mismatch: an older
+ * program has its markets and no extension at all. Otherwise the extension says whether the market can be opened on.
+ */
+export const marketLayout = (market: Uint8Array | null, marketSize: number, ext: Uint8Array | null, extSize: number): "ok" | "mismatch" | "missing" =>
+  programLayout(market, marketSize) === "mismatch" ? "mismatch" : programLayout(ext, extSize);
+
 /** Why nothing can be opened on the picked market just now, or null. */
 export const openRefusal = (s: Pick<State, "marketId" | "programMismatch" | "unconfirmed">): string | null =>
   s.programMismatch ? COPY.programMismatch : s.unconfirmed?.includes(s.marketId) ? COPY.openUnconfirmed : null;

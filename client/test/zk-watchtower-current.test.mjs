@@ -277,7 +277,7 @@ test("off by default: the page warns about watchtower cover only when the build 
   assert.equal(watchtowerWarning(reduce(s, { type: "form", patch: { leverage: 1 } }), true), null);
   const main = text("client/app/private/main.ts");
   assert.match(main, /const watchtowerConfigured = \(\(import\.meta\.env\.VITE_ZK_WATCHTOWER \?\? ""\) as string\)\.trim\(\) === "1";/);
-  assert.match(main, /mount\([^\n]*watchtowerConfigured\)/);
+  assert.match(main, /mount\([^\n]*watchtowerConfigured[,)]/);
   const viewTs = text("client/app/private/view.ts");
   assert.match(viewTs, /watchtowerWarning\(s, watchtowerConfigured\)/);
   assert.ok(!/COPY\.watchtowerNoCover|watchtowerCover\(/.test(viewTs), "the view shows the warning only through watchtowerWarning");

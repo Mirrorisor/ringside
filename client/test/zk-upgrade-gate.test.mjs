@@ -63,17 +63,17 @@ const KEYS = ["OPEN_VK", "REFRESH_VK", "SETTLE_VK"].map((c) => {
 });
 const elfHeader = () => { const e = Buffer.alloc(64); e.write("\x7fELF", "latin1"); e.writeUInt32LE(3, 48); return e; };
 /** A ZK perps build holds its market seed; the other programs of this repo do not. */
-const zkElf = () => Buffer.concat([elfHeader(), Buffer.from("zkmarket"), Buffer.alloc(100)]);
+const zkElf = () => Buffer.concat([elfHeader(), Buffer.from("zkmarket"), PROGRAM.toBuffer(), Buffer.alloc(100)]);
 // The proof version and key fingerprint of vk.rs, and the block that holds both in a built program (programs/ringside_zk_perps/src/proof.rs).
 const VERSION = Number(/PROOF_VERSION: u8 = (\d+);/.exec(vkRs)[1]);
 const FINGERPRINT = bytesOf(/KEYS_FINGERPRINT: \[u8; 8\] = \[([^\]]*)\]/.exec(vkRs)[1]);
 const OTHER_KEYS = Buffer.from("0102030405060708", "hex");
 const marker = (version = VERSION, keys = FINGERPRINT) => Buffer.concat([Buffer.from("ringside-zk-proof-marker"), Buffer.from([version]), keys]);
-/** `change` is [circuit, piece]: that constant differs by one byte. `markers` are the build's proof markers. */
-function program(change, markers = [marker()]) {
+/** `change` is [circuit, piece]: that constant differs by one byte. `markers` are the build's proof markers, `id` the program id it was built for. */
+function program(change, markers = [marker()], id = PROGRAM) {
   const keys = KEYS.map((k) => k.map((b) => Buffer.from(b)));
   if (change) keys[change[0]][change[1]][5] ^= 1;
-  return Buffer.concat([elfHeader(), Buffer.from("zkmarket"), ...markers.flatMap((b) => [b, Buffer.alloc(3)]), ...keys.flat().flatMap((b) => [b, Buffer.alloc(7)])]);
+  return Buffer.concat([elfHeader(), Buffer.from("zkmarket"), id.toBuffer(), ...markers.flatMap((b) => [b, Buffer.alloc(3)]), ...keys.flat().flatMap((b) => [b, Buffer.alloc(7)])]);
 }
 const scratch = [];
 const tmp = (prefix) => { const d = mkdtempSync(join(tmpdir(), prefix)); scratch.push(d); return d; };
@@ -149,6 +149,14 @@ async function check(rpcOpts, flags = [], local = async () => []) {
     return { code, text: out.join("\n") };
   } finally { await rpc.close(); }
 }
+
+test("accounts of an older layout are reported with the way to read them (--idl), not as a bare decoding error", async () => {
+  // The deployed pilot's accounts are shorter than this checkout's (runbook path B counts them after the move).
+  const r = await check({ statuses: ["open"], tweak: (a) => ({ data: a.data.subarray(0, a.data.length - 16) }) }, ["--skip-local"]);
+  assert.equal(r.code, 1);
+  assert.match(r.text, /NOT READY: the check could not complete: zkAccount [1-9A-HJ-NP-Za-km-z]{32,44} \(\d+ bytes\) cannot be decoded with this IDL/);
+  assert.match(r.text, /--idl <the deployed build's IDL>/);
+});
 
 test("gate: passes only with every account Done", async () => {
   const ok = await check({ statuses: ["done", "done"] });
@@ -316,6 +324,28 @@ test("zk-upgrade.sh: with unchanged keys it deploys over undrained accounts, on 
   assert.equal(r.status, 0, r.out);
   assert.match(r.out, /KEYS UNCHANGED/);
   assert.match(box.calls(), /program deploy/);
+});
+
+test("a build that does not hold the --program id is refused, for a first deploy and for an upgrade", async () => {
+  const other = soFile(program(null, [marker()], Keypair.generate().publicKey));
+  const why = /does not hold the program id/;
+  refused(await check({ deployed: false }, ["--allow-new", "--so", other, "--skip-local"], notNeeded), why);
+  for (const flags of [[], ["--strand-accounts"], ["--skip-local"]]) {
+    refused(await check({ statuses: ["done"], elf: program() }, ["--so", other, ...flags]), why);
+    refused(await check({ statuses: ["open"], elf: program() }, ["--so", other, ...flags]), why);
+  }
+  assert.equal((await check({ statuses: ["done"], elf: program() }, ["--so", "/nowhere.so"])).code, 1, "a build that cannot be read is not passed");
+});
+
+test("--first-deploy passes only while nothing is at the id, and says plainly that the deploy is done", async () => {
+  const so = soFile(program()), flags = ["--first-deploy", "--so", so];
+  const fresh = await check({ deployed: false }, flags);
+  assert.equal(fresh.code, 0, fresh.text);
+  assert.match(fresh.text, /^READY: .*first deploy/m);
+  for (const opts of [{ statuses: [], elf: program(), markets: 0 }, { statuses: ["open"], elf: program() }]) {
+    refused(await check(opts, flags, notNeeded), /is already on this cluster, so this is not a first deploy/);
+  }
+  refused(await check({ deployed: false, leftover: true }, flags), /NOT READY/);
 });
 
 // ---- the scripts that deploy ----

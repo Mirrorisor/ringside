@@ -187,8 +187,109 @@ test("the runbooks: the local validator test runs against the new id before the 
   const at = (s) => { const i = d.indexOf(s); assert.ok(i >= 0, s); return i; };
   assert.ok(at("declare_id!") < at("ZK_LOCALNET_PROGRAM_ID=$ID npm run test:zk-int"));
   assert.ok(at("ZK_LOCALNET_PROGRAM_ID=$ID npm run test:zk-int") < at("--program-id ~/zk-devnet/new-program.json"));
-  assert.match(d, /zk-cutover-check\.mjs [^\n]*--so \.\.\/target\/deploy\/ringside_zk_perps\.so --allow-new && cd \.\./);
+  assert.match(d, /zk-cutover-check\.mjs [^\n]*--so \.\.\/target\/deploy\/ringside_zk_perps\.so --first-deploy && cd \.\./);
   for (const [cmd] of d.matchAll(/zk-market-admin\.mjs (block-opens|restore-tiers) --rpc[^`]*?\n```/g)) assert.match(cmd, /--yes/, cmd);
   assert.match(read("zk-devnet.md"), /ZK_LOCALNET_PROGRAM_ID=\$ID npm run test:zk-int/);
   assert.match(readFileSync(new URL("../scripts/zk-localnet.mjs", import.meta.url), "utf8"), /ZK_LOCALNET_PROGRAM_ID/);
+});
+
+// Found by rehearsing path B on a local validator (the deployed branch's program beside the new one).
+const pathB = () => { const d = readFileSync(new URL("../../docs/zk-bls12381-cutover.md", import.meta.url), "utf8"); return d.slice(d.indexOf("## Path B"), d.indexOf("## Mainnet")); };
+
+test("path B: the old program's accounts are counted with the old build's IDL, from client/", () => {
+  assert.match(pathB(), /cd client && npm run build && node scripts\/zk-cutover-check\.mjs --rpc "\$RPC" --program <OLD_ID> --skip-local --idl ~\/zk-devnet\/live-idl\.json/);
+});
+
+test("path B: running the droplet steps again cannot overwrite the kept old page or keeper image", () => {
+  const b = pathB();
+  assert.match(b, /docker image inspect ringside-zk-keeper:pre-restart >\/dev\/null 2>&1 \|\| docker tag ringside-zk-keeper:local ringside-zk-keeper:pre-restart/);
+  assert.match(b, /cp -a \/opt\/ringside\/zk-pilot\/\. \/opt\/ringside\/zk-pilot-old\/ && diff -r \/opt\/ringside\/zk-pilot \/opt\/ringside\/zk-pilot-old/, "the kept copy is compared");
+  assert.doesNotMatch(b, /zk-pilot-old\/private\.html \] \|\| cp -a/, "a copy that stopped halfway must not count as kept");
+  assert.doesNotMatch(b, /rm -rf \/opt\/ringside\/zk-pilot/, "the old page is moved, never deleted");
+});
+
+test("first deploys go through a named buffer and no seed phrase is printed", () => {
+  for (const f of ["zk-bls12381-cutover.md", "zk-devnet.md"]) {
+    const d = readFileSync(new URL(`../../docs/${f}`, import.meta.url), "utf8");
+    const deploys = [...d.matchAll(/solana program deploy target\/deploy\/ringside_zk_perps\.so[^`]*?\n *```/g)].map((m) => m[0]);
+    assert.ok(deploys.length, f);
+    for (const cmd of deploys) assert.match(cmd, /--buffer ~\/zk-devnet\/buffer\.json/, f);
+    assert.match(d, /solana-keygen new --no-bip39-passphrase --silent -o ~\/zk-devnet\/buffer\.json/, f);
+  }
+  assert.match(pathB(), /solana-keygen new --no-bip39-passphrase --silent -o ~\/zk-devnet\/new-program\.json/);
+});
+
+test("path B says what to do when a step fails halfway", () => {
+  const b = pathB();
+  for (const s of ["### If a step fails", "solana program close --buffers", "use a new Program Id", "restore-tiers"]) assert.ok(b.includes(s), s);
+});
+
+test("the runbook states what the deployed page really shows while opens are blocked", () => {
+  const d = readFileSync(new URL("../../docs/zk-bls12381-cutover.md", import.meta.url), "utf8");
+  assert.doesNotMatch(d, /open attempt fails with the open-interest message/);
+  assert.match(d, /"Simulation failed\."/);
+});
+
+// ---- path B: the old program's markets, saved once and used for the block, the new markets and the way back ---------------------------------
+const chainMarket = async (over = {}) => {
+  const { anchorParams } = await import("../dist/zk/anchor-params.js");
+  const { MEMECOIN_PARAMS } = await import("../dist/zk/pilot-params.js");
+  return { id: 4, ...anchorParams({ ...MEMECOIN_PARAMS, maxMarkAgeSlots: 175n }), ...over };
+};
+
+test("path B: a saved market recreates the old market's own parameters", async () => {
+  const { paramsFile } = await import("../scripts/zk-restart-markets.mjs");
+  const { MAJOR_PARAMS, mergeParams, paramsFileOverrides } = await import("../dist/zk/pilot-params.js");
+  const { paramsFromAccount } = await import("../dist/zk/anchor-params.js");
+  const m = await chainMarket();
+  const file = JSON.parse(JSON.stringify(paramsFile(m)));
+  assert.deepEqual(mergeParams(MAJOR_PARAMS, paramsFileOverrides(file)), paramsFromAccount(m));
+});
+
+test("path B: markets already blocked are not saved, so the blocked tiers never become the tiers to restore or to copy", async () => {
+  const { paramsFile } = await import("../scripts/zk-restart-markets.mjs");
+  const { BLOCKING_TIER } = await import("../dist/zk/admin-guards.js");
+  const { BN } = await import("../dist/perps/anchor.js");
+  const m = await chainMarket({ tiers: [0, 1, 2].map(() => new BN(BLOCKING_TIER.toString())) });
+  assert.throws(() => paramsFile(m), /blocked/);
+});
+
+test("path B: parameters a new market would be refused for stop the save, before anything is blocked", async () => {
+  const { paramsFile } = await import("../scripts/zk-restart-markets.mjs");
+  const { BN } = await import("../dist/perps/anchor.js");
+  const m = await chainMarket();
+  const reward = new BN(m.openFee.toString()).addn(1);
+  assert.throws(() => paramsFile({ ...m, keeperReward: reward }), /keeperReward must not exceed openFee/);
+});
+
+test("path B: every market needs a label from ZK_MARKETS, and a label names its tier", async () => {
+  const { labelled } = await import("../scripts/zk-restart-markets.mjs");
+  const rows = [{ id: 2, address: "B" }, { id: 1, address: "A" }];
+  assert.deepEqual(labelled(rows, "A:SOL,B:WIF").map((r) => [r.id, r.label, r.tier]), [[1, "SOL", "major"], [2, "WIF", "memecoin"]]);
+  assert.throws(() => labelled(rows, "A:SOL"), /market 2 .*no label/);
+});
+
+test("the founder steps are one line each, have nothing to fill in, and validate the web server before starting it", () => {
+  const d = readFileSync(new URL("../../docs/zk-bls12381-cutover.md", import.meta.url), "utf8");
+  const s = d.slice(d.indexOf("### Founder steps, one line each"), d.indexOf("## Mainnet"));
+  const blocks = [...s.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1].trimEnd());
+  assert.ok(blocks.length >= 20);
+  for (const b of blocks) assert.ok(!b.includes("\n"), b.slice(0, 80));
+  assert.equal(blocks.join("\n").match(/<[A-Za-z_0-9 ]+>/g), null, "nothing to fill in");
+  const at = (needle) => blocks.findIndex((b) => b.includes(needle));
+  assert.equal(at("zk-cutover-check.mjs"), 1, "the read-only check of the old program comes first, after the settings");
+  assert.ok(at("zk-restart-markets.mjs save") < at("zk-restart-markets.mjs block"), "the markets are saved before they are blocked");
+  assert.ok(at("cp -a /opt/ringside/zk-pilot/.") > 0 && at("cp -a /opt/ringside/zk-pilot/.") < at("rsync -a dist-app"), "the old page is kept before the new one is copied");
+  assert.ok(at("caddy validate") > 0 && at("caddy validate") < at("up -d --no-deps caddy"));
+  assert.match(s, /reload the page/);
+  for (const [, script] of blocks.join("\n").matchAll(/(?:node |scripts\/)([a-z-]+\.mjs)/g)) assert.ok(existsSync(new URL(`../scripts/${script}`, import.meta.url)), script);
+});
+
+test("the founder steps never start the price proxy, and build the page with it and passkeys off", () => {
+  const d = readFileSync(new URL("../../docs/zk-bls12381-cutover.md", import.meta.url), "utf8");
+  const blocks = [...d.slice(d.indexOf("### Founder steps, one line each"), d.indexOf("## Mainnet")).matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]);
+  for (const b of blocks) {
+    assert.doesNotMatch(b, /zk-hermes|docker compose(?: --profile zk)? up -d(?: --no-build| --build)?\s*(?:&&|$)/m, b.slice(0, 80));
+  }
+  assert.match(blocks.find((b) => b.includes("vite build")), /VITE_ZK_PASSKEY_RP_ID= VITE_ZK_HERMES_PROXY= /);
 });
