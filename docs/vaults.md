@@ -25,7 +25,7 @@ the program PRs (V PR1 to PR5) have one reference. Source plan: "Ringside: manda
 | Largest notional per position | 5,000 USDC | open proof, with `OwnerLimits.max_notional` | existing open proof |
 | Allowed sides | long only | `MandateCheck` (phase 4, V PR11 and PR12) | new small circuit |
 | Drawdown budget | never below 80% of the high-water mark | `ringside_vaults`, from the floor (below) | no |
-| Daily loss limit | at most 5% of the day's starting floor | `ringside_vaults`, from the floor | no |
+| Daily loss limit | share price at most 5% below the day's start | `ringside_vaults`, from the floor | no |
 | Direction flips per day | at most 4 | `ringside_vaults`, from opens within the day (side is hidden, so this counts close-then-open turns; see below) | no |
 | Holding time | close within 72 h; no close in the first 10 min | `ringside_vaults`, from open and close times; anyone may force a close after the limit | no |
 | Share of a market | vault tiers at most 25% of the market's open-interest room | `ringside_vaults`, from `liable_tier_total` | no |
@@ -43,8 +43,9 @@ is a value the vault can never fall below. That is the floor:
 Every open must keep, after the tier leaves:
 
     (floor - tier) / total_shares >= hwm_per_share * (1 - max_drawdown_bps / 10_000)     (drawdown budget)
-    (floor - tier) >= day_start_floor * (1 - daily_loss_bps / 10_000)                    (daily loss limit)
+    (floor - tier) / total_shares >= day_start_price * (1 - daily_loss_bps / 10_000)     (daily loss limit)
 
+Both are per share, with the virtual offset, so a deposit or withdrawal during the day moves neither limit.
 Both hold whatever the hidden positions are. The price is that they are conservative: a 20% budget allows at
 most 20% of the vault at risk at once.
 
@@ -66,7 +67,7 @@ One per program, created once by `initialize_config`, which only the program's u
 | Field | Type | Notes |
 |---|---|---|
 | `authority` | Pubkey | may pause; handed over in two steps (`propose_authority`, `accept_authority`) |
-| `usdc_mint` | Pubkey | the one mint every vault holds: a six-decimal SPL Token mint (mock USDC). No setter |
+| `usdc_mint` | Pubkey | the one mint every vault holds: a six-decimal SPL Token mint with no freeze authority (mock USDC). No setter |
 | `paused` | bool | while set, no new vault and no deposit. Withdrawals are never paused |
 | `bump`, `version` | u8 | |
 | `_reserved` | [u8; 64] | zeroed, for later fields |
@@ -87,8 +88,8 @@ Token-2022 mints and the Token-2022 program are refused by the account types.
 | `manager_shares` | u64 | mirrors the manager's `Depositor.shares` for the stake rule |
 | `open_positions` | u16 | live `VaultPosition`s; 0 means flat |
 | `hwm_per_share_q64` | u128 | vault high-water mark per share (drawdown budget) |
-| `day` | i64 | UTC day number of `day_start_floor` |
-| `day_start_floor` | u64 | floor at the first action of the day |
+| `day` | i64 | UTC day number of `day_start_price_q64` |
+| `day_start_price_q64` | u128 | share price at the first action of the day (daily loss limit) |
 | `day_reopens` | u16 | opens after a close today (direction-flip cap) |
 | `epoch` | u32 | current epoch number |
 | `epoch_start_ts` | i64 | start of the trading period |
@@ -97,7 +98,7 @@ Token-2022 mints and the Token-2022 program are refused by the account types.
 | `bump`, `authority_bump`, `usdc_bump` | u8 | |
 | `version` | u8 | layout version, 1 |
 | `deposits_closed` | bool | set by the manager: no deposit from anyone else (`set_deposits_closed`, reversible) |
-| `_reserved` | [u8; 127] | zeroed, for later fields |
+| `_reserved` | [u8; 119] | zeroed, for later fields |
 
 ### Vault authority — `["vault_auth", vault]`
 
@@ -123,12 +124,13 @@ An SPL token account for `usdc_mint` with `authority = vault authority`.
 | `daily_loss_bps` | u16 | 0 = off; at most `max_drawdown_bps` |
 | `max_daily_reopens` | u16 | `u16::MAX` = off |
 | `max_hold_secs` | i64 | 0 = off |
-| `min_hold_secs` | i64 | below `max_hold_secs` |
+| `min_hold_secs` | i64 | below `max_hold_secs` when that is on, and always below `epoch_secs` |
 | `max_market_share_bps` | u16 | share of the market's open-interest room |
 | `epoch_secs` | i64 | trading period; 1 hour to 30 days, default 7 days |
 
 Tightening means: a market removed, any maximum lowered, any minimum raised, a side bit cleared, a loss limit
-lowered. Nothing can loosen after creation (decision 6).
+lowered. Nothing can loosen after creation (decision 6). A raised minimum holding time applies to positions opened after it
+(V PR4), so `VaultPosition` keeps the one it opened under.
 
 ### `FeeTerms` (stored on `Vault`)
 
@@ -197,7 +199,7 @@ Two ways out:
 
 The floor exit pays out less than the exit is worth, so it never hurts the holders who stay.
 
-A withdrawal cannot name the vault's own USDC account as the destination.
+A withdrawal pays only an account the withdrawing wallet owns, never the vault's own USDC account.
 
 **Positions and other people's money.** A withdrawal needs a flat vault. Once positions exist (V PR3), a manager
 who keeps one open would hold depositors in, so positions must not be used with other people's money before the
@@ -242,7 +244,7 @@ stays open meanwhile, and the guardian (V PR10) can settle.
 - The manager can close the vault to new deposits (`set_deposits_closed`). This does not release the 5% that the
   manager must keep while others stay in; how a manager winds a vault down is still to be decided.
 - When the last share is withdrawn, the vault's peak price (`hwm_per_share_q64`) starts again at the price of the
-  next deposit. A vault that is winding down takes no deposit, so it is never revived.
+  next deposit, and so does the day's starting price. A vault that is winding down takes no deposit, so it is never revived.
 - Performance fees are paid only above each depositor's high-water mark (attack review).
 
 ## Disclosure (attack review)
@@ -264,7 +266,7 @@ from these and from `ZkAccount` state alone.
 `BadMandate`, `BadFees`, `NotFlat`, `ZeroAmount`, `MathOverflow`, `Unauthorized`, `WrongMint`,
 `LoosensMandate`, `RaisesFee`, `StakeTooLow`, `ManagerStakeRule`, `WindingDown`, `InsufficientShares`,
 `DustDeposit`, `NotEnabled`, `Paused`, `NotUpgradeAuthority`, `NotPendingAuthority`, `TooFewShares`,
-`DepositsClosed`, `PayoutToVault`. Codes are append-only.
+`DepositsClosed`, `PayoutToVault`, `FreezableMint`. Codes are append-only.
 
 ## Deploying (devnet)
 
@@ -278,6 +280,7 @@ authority), shows them and sends only after a "yes".
 
 - Vault creation starts from an approved list of managers, not from anyone (the program has no list yet).
 - The pause key (the config authority) is a multisig.
+- The config refuses a mint with a freeze authority, which mainnet USDC has: decide how that is handled.
 - The outside audit and the legal view above.
 
 ## PR order

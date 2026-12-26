@@ -126,6 +126,10 @@ fn nine_decimal_mint() -> Pubkey {
 fn token_2022_mint() -> Pubkey {
     Keypair::new_from_array([8u8; 32]).pubkey()
 }
+/// A six-decimal mint whose accounts somebody can freeze.
+fn freezable_mint() -> Pubkey {
+    Keypair::new_from_array([9u8; 32]).pubkey()
+}
 
 struct Env {
     ctx: ProgramTestContext,
@@ -156,6 +160,11 @@ impl Env {
         let mut nine = packed_mint();
         nine.data[44] = 9;
         pt.add_account(nine_decimal_mint(), nine);
+        let mut freezable = packed_mint();
+        // COption tag and key of the freeze authority, the last 36 bytes of a mint.
+        freezable.data[46] = 1;
+        freezable.data[50..82].copy_from_slice(&[15u8; 32]);
+        pt.add_account(freezable_mint(), freezable);
         pt.add_account(token_2022_mint(), Account { owner: anchor_spl::token_2022::ID, ..packed_mint() });
         let admin = Keypair::new_from_array([14u8; 32]);
         pt.add_account(admin.pubkey(), Account { lamports: 100 * SOL, owner: system_program::ID, ..Account::default() });
@@ -651,7 +660,7 @@ async fn vault_and_depositor_accounts_carry_a_version_byte_and_spare_bytes() {
     env.create(100 * USDC).await;
     env.deposit(1, 100 * USDC).await.unwrap();
     // 8 discriminator + the fields, then one version byte and zeroed room for later fields.
-    for (key, fields, spare) in [(env.vault(), 488, 128), (env.depositor(&env.alice.key.pubkey()), 105, 32)] {
+    for (key, fields, spare) in [(env.vault(), 496, 120), (env.depositor(&env.alice.key.pubkey()), 105, 32)] {
         let data = env.ctx.banks_client.get_account(key).await.unwrap().unwrap().data;
         assert_eq!(data.len(), 8 + fields + 1 + spare);
         assert_eq!(data[8 + fields], 1, "version");
@@ -685,6 +694,9 @@ async fn the_config_mint_must_be_a_six_decimal_spl_token_mint() {
     let admin = env.admin.insecure_clone();
     let ix = env.init_config_ix(admin.pubkey(), nine_decimal_mint());
     assert_eq!(custom_err(env.send(&[ix], &[&admin]).await.unwrap_err()), code(VaultError::WrongMint));
+    // A freeze authority could stop every withdrawal.
+    let ix = env.init_config_ix(admin.pubkey(), freezable_mint());
+    assert_eq!(custom_err(env.send(&[ix], &[&admin]).await.unwrap_err()), code(VaultError::FreezableMint));
     // A Token-2022 mint is refused by the account type, so no extension can reach a vault.
     let ix = env.init_config_ix(admin.pubkey(), token_2022_mint());
     let wrong_owner = anchor_lang::error::ErrorCode::AccountOwnedByWrongProgram as u32;
@@ -956,4 +968,93 @@ async fn an_emptied_vault_restarts_its_peak_price_and_a_winding_down_one_is_not_
     assert_eq!(custom_err(env.deposit(0, 300 * USDC).await.unwrap_err()), code(VaultError::WindingDown));
     let after = env.vault_state().await;
     assert_eq!((after.status, after.hwm_per_share_q64), (VaultStatus::WindingDown, before.hwm_per_share_q64));
+}
+
+/// VG-2: a withdrawal pays an account of the wallet that signs it.
+#[cfg(feature = "vault-tests")]
+#[tokio::test]
+async fn a_withdrawal_pays_only_the_wallets_own_account() {
+    let mut env = Env::new().await;
+    env.create(100 * USDC).await;
+    env.deposit(1, 500 * USDC).await.unwrap();
+    let alice = env.alice.key.insecure_clone();
+    let shares = env.shares_of(alice.pubkey()).await;
+    let (mine, bobs) = (env.alice.usdc, env.bob.usdc);
+    let mut ix = env.withdraw_ix(&env.alice, shares);
+    for meta in ix.accounts.iter_mut().filter(|a| a.pubkey == mine) {
+        meta.pubkey = bobs;
+    }
+    let not_the_owner = anchor_lang::error::ErrorCode::ConstraintTokenOwner as u32;
+    assert_eq!(custom_err(env.send(&[ix], &[&alice]).await.unwrap_err()), not_the_owner);
+    assert_eq!(env.shares_of(alice.pubkey()).await, shares);
+    // Any account of hers will do.
+    let second = Pubkey::new_unique();
+    env.ctx.set_account(&second, &packed_token(mint_key(), alice.pubkey(), 0).into());
+    let mut ix = env.withdraw_ix(&env.alice, shares);
+    for meta in ix.accounts.iter_mut().filter(|a| a.pubkey == mine) {
+        meta.pubkey = second;
+    }
+    env.send(&[ix], &[&alice]).await.unwrap();
+    assert!(env.usdc_balance(second).await >= 500 * USDC - 1);
+}
+
+/// VG-3: neither a new mandate nor a tightened one can hold a position for a whole trading period or longer.
+#[cfg(feature = "vault-tests")]
+#[tokio::test]
+async fn the_minimum_holding_time_stays_below_the_trading_period() {
+    let mut env = Env::new().await;
+    let m = env.manager.key.insecure_clone();
+    let mut open_ended = mandate();
+    open_ended.max_hold_secs = 0;
+    let mut long = open_ended;
+    long.min_hold_secs = long.epoch_secs;
+    let ix = env.create_ix(long, FEES, 100 * USDC);
+    assert_eq!(custom_err(env.send(&[ix], &[&m]).await.unwrap_err()), code(VaultError::BadMandate));
+
+    let ix = env.create_ix(open_ended, FEES, 100 * USDC);
+    env.send(&[ix], &[&m]).await.unwrap();
+    for secs in [open_ended.epoch_secs, i64::MAX] {
+        long.min_hold_secs = secs;
+        let ix = env.manager_ix(m.pubkey(), rv::instruction::TightenMandate { next: long }.data());
+        assert_eq!(custom_err(env.send(&[ix], &[&m]).await.unwrap_err()), code(VaultError::BadMandate));
+    }
+    long.min_hold_secs = open_ended.epoch_secs - 1;
+    let ix = env.manager_ix(m.pubkey(), rv::instruction::TightenMandate { next: long }.data());
+    env.send(&[ix], &[&m]).await.unwrap();
+    assert_eq!(env.vault_state().await.mandate, long);
+}
+
+/// VG-4: the day's starting mark is a share price, so money moving in or out does not count as a gain or a loss.
+#[cfg(feature = "vault-tests")]
+#[tokio::test]
+async fn deposits_and_withdrawals_do_not_move_the_days_starting_mark() {
+    let mut env = Env::new().await;
+    env.create(1_000 * USDC).await;
+    let start = env.vault_state().await.day_start_price_q64;
+    assert_eq!(start, rv::price_per_share_q64(1_000 * USDC * 1_000, 1_000 * USDC));
+    // How far the price now is from the day's start, in parts per billion.
+    async fn drift(env: &mut Env) -> u128 {
+        let v = env.vault_state().await;
+        let assets = env.usdc_balance(env.vault_usdc()).await;
+        rv::price_per_share_q64(v.total_shares, assets).abs_diff(v.day_start_price_q64) * 1_000_000_000 / v.day_start_price_q64
+    }
+    env.deposit(1, 9_000 * USDC).await.unwrap();
+    assert_eq!(env.vault_state().await.day_start_price_q64, start);
+    assert_eq!(drift(&mut env).await, 0, "ten times the money, no gain");
+    let a = env.shares_of(env.alice.key.pubkey()).await;
+    env.withdraw(1, a / 2).await.unwrap();
+    assert_eq!(drift(&mut env).await, 0, "nearly half the money gone, no loss");
+    // A real loss shows in full: 5% of the assets is 5% of the price.
+    let assets = env.usdc_balance(env.vault_usdc()).await;
+    env.patch_usdc_out(assets / 20).await;
+    assert!(drift(&mut env).await.abs_diff(50_000_000) <= 1);
+
+    // An emptied vault starts its day again with its peak.
+    let a = env.shares_of(env.alice.key.pubkey()).await;
+    env.withdraw(1, a).await.unwrap();
+    let m = env.shares_of(env.manager.key.pubkey()).await;
+    env.withdraw(0, m).await.unwrap();
+    env.deposit(0, 300 * USDC).await.unwrap();
+    let v = env.vault_state().await;
+    assert_eq!(v.day_start_price_q64, v.hwm_per_share_q64);
 }

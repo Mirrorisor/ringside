@@ -67,7 +67,7 @@ export interface FeeTerms { mgmtFeeBpsPerYear: number; perfFeeBps: number }
 export type VaultStatus = "Active" | "Settling" | "WindingDown";
 export interface VaultAccount {
   manager: PublicKey; vaultId: bigint; usdcMint: PublicKey; usdc: PublicKey; mandate: Mandate; fees: FeeTerms;
-  totalShares: bigint; managerShares: bigint; openPositions: number; hwmPerShareQ64: bigint; day: bigint; dayStartFloor: bigint;
+  totalShares: bigint; managerShares: bigint; openPositions: number; hwmPerShareQ64: bigint; day: bigint; dayStartPriceQ64: bigint;
   dayReopens: number; epoch: number; epochStartTs: bigint; status: VaultStatus; createdTs: bigint; bump: number; authorityBump: number; usdcBump: number; version: number; depositsClosed: boolean;
 }
 export interface ConfigAccount { authority: PublicKey; usdcMint: PublicKey; paused: boolean; bump: number; version: number }
@@ -150,7 +150,7 @@ export function mandateProblem(m: Mandate): string | undefined {
   if (m.allowedSides === 0 || m.allowedSides > 3) return "allow long, short or both";
   if (m.maxDrawdownBps < LIMITS.minDrawdownBps || m.maxDrawdownBps > LIMITS.maxDrawdownBps) return "drawdown out of range";
   if (m.dailyLossBps > m.maxDrawdownBps) return "daily loss above the drawdown budget";
-  if (m.maxHoldSecs < 0n || m.minHoldSecs < 0n || (m.maxHoldSecs !== 0n && m.minHoldSecs >= m.maxHoldSecs)) return "holding times out of range";
+  if (m.maxHoldSecs < 0n || m.minHoldSecs < 0n || (m.maxHoldSecs !== 0n && m.minHoldSecs >= m.maxHoldSecs) || m.minHoldSecs >= m.epochSecs) return "holding times out of range";
   if (m.maxMarketShareBps === 0 || BigInt(m.maxMarketShareBps) > BPS) return "market share out of range";
   if (m.epochSecs < BigInt(LIMITS.minEpochSecs) || m.epochSecs > BigInt(LIMITS.maxEpochSecs)) return "epoch out of range";
   return undefined;
@@ -238,6 +238,7 @@ export async function depositFromChain(
   return { ...quote, instruction: depositIx({ wallet: p.wallet, vault: p.vault, walletUsdc: p.walletUsdc, amount: p.amount, minShares: quote.minShares, programId: pid }) };
 }
 
+/** `walletUsdc` must belong to `wallet`: the program refuses a payout to anyone else's account. */
 export function withdrawIx(p: { wallet: PublicKey; vault: PublicKey; walletUsdc: PublicKey; shares: bigint; programId?: PublicKey }) {
   if (p.shares <= 0n) throw new Error("shares must be above zero");
   const pid = p.programId ?? VAULTS_PROGRAM_ID;
@@ -307,12 +308,12 @@ export function decodeVault(data: Uint8Array): VaultAccount {
   const r = new R(data.subarray(8));
   const manager = r.key(), vaultId = r.u64(), usdcMint = r.key(), usdc = r.key(), mandate = readMandate(r);
   const fees = { mgmtFeeBpsPerYear: r.u16(), perfFeeBps: r.u16() };
-  const totalShares = r.u64(), managerShares = r.u64(), openPositions = r.u16(), hwmPerShareQ64 = r.u128(), day = r.i64(), dayStartFloor = r.u64();
+  const totalShares = r.u64(), managerShares = r.u64(), openPositions = r.u16(), hwmPerShareQ64 = r.u128(), day = r.i64(), dayStartPriceQ64 = r.u128();
   const dayReopens = r.u16(), epoch = r.u32(), epochStartTs = r.i64(), statusByte = r.u8(), createdTs = r.i64();
   const status = STATUS[statusByte];
   if (!status) throw new Error("unknown vault status");
   return {
-    manager, vaultId, usdcMint, usdc, mandate, fees, totalShares, managerShares, openPositions, hwmPerShareQ64, day, dayStartFloor, dayReopens,
+    manager, vaultId, usdcMint, usdc, mandate, fees, totalShares, managerShares, openPositions, hwmPerShareQ64, day, dayStartPriceQ64, dayReopens,
     epoch, epochStartTs, status, createdTs, bump: r.u8(), authorityBump: r.u8(), usdcBump: r.u8(), version: r.u8(), depositsClosed: r.u8() !== 0,
   };
 }
@@ -335,10 +336,10 @@ export function encodeVault(v: VaultAccount): Uint8Array {
   writeMandate(w, v.mandate);
   writeFees(w, v.fees);
   w.u64(v.totalShares).u64(v.managerShares).u16(v.openPositions).u128(v.hwmPerShareQ64)
-    .i64(v.day).u64(v.dayStartFloor).u16(v.dayReopens).u32(v.epoch).i64(v.epochStartTs).u8(STATUS.indexOf(v.status)).i64(v.createdTs)
+    .i64(v.day).u128(v.dayStartPriceQ64).u16(v.dayReopens).u32(v.epoch).i64(v.epochStartTs).u8(STATUS.indexOf(v.status)).i64(v.createdTs)
     .u8(v.bump).u8(v.authorityBump).u8(v.usdcBump).u8(v.version).u8(v.depositsClosed ? 1 : 0);
   // The zeroed spare bytes (`Vault::_reserved`).
-  return Uint8Array.from([...discriminator("account", "Vault"), ...w.bytes(), ...new Uint8Array(127)]);
+  return Uint8Array.from([...discriminator("account", "Vault"), ...w.bytes(), ...new Uint8Array(119)]);
 }
 
 // ---------- Proving secret ----------
